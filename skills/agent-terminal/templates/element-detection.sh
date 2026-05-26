@@ -46,7 +46,7 @@ sleep 0.5
 echo -e "${YELLOW}Step 2: Getting snapshot with detected elements...${NC}"
 echo ""
 
-SNAPSHOT=$($AGENT_TERMINAL snapshot -s "$SESSION")
+SNAPSHOT=$($AGENT_TERMINAL snapshot -s "$SESSION" --format json)
 
 # Show element summary
 echo -e "${GREEN}Detected elements:${NC}"
@@ -81,13 +81,13 @@ echo -e "${YELLOW}Step 4: Toggling 'darkmode' (currently off)...${NC}"
 HASH1=$(echo "$SNAPSHOT" | jq -r '.content_hash')
 
 # Navigate to darkmode (second option) and toggle
-$AGENT_TERMINAL key -s "$SESSION" Down >/dev/null  # Move to darkmode
-$AGENT_TERMINAL key -s "$SESSION" Space >/dev/null # Toggle it
+$AGENT_TERMINAL press -s "$SESSION" ArrowDown >/dev/null  # Move to darkmode
+$AGENT_TERMINAL press -s "$SESSION" Space >/dev/null      # Toggle it
 
 sleep 0.2
 
 # Get new snapshot and hash
-SNAPSHOT2=$($AGENT_TERMINAL snapshot -s "$SESSION")
+SNAPSHOT2=$($AGENT_TERMINAL snapshot -s "$SESSION" --format json)
 HASH2=$(echo "$SNAPSHOT2" | jq -r '.content_hash')
 
 # Verify change
@@ -121,13 +121,13 @@ echo ""
 # -----------------------------------------------------------------------------
 echo -e "${YELLOW}Step 6: Confirming selection with Enter...${NC}"
 
-$AGENT_TERMINAL key -s "$SESSION" Enter >/dev/null
+$AGENT_TERMINAL press -s "$SESSION" Enter >/dev/null
 
 sleep 0.3
 
 # Check final state
 echo -e "${GREEN}Final screen state:${NC}"
-$AGENT_TERMINAL snapshot -s "$SESSION" --format text 2>/dev/null | head -5 || echo "  (dialog closed)"
+$AGENT_TERMINAL snapshot -s "$SESSION" --format ansi 2>/dev/null | head -5 || echo "  (dialog closed)"
 echo ""
 
 # -----------------------------------------------------------------------------
