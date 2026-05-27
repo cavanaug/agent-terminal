@@ -13,7 +13,7 @@ use clap::{CommandFactory, Parser};
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::args::{Cli, Commands};
+use crate::args::{Cli, Commands, DiffCommands};
 use crate::daemon::client::DaemonClient;
 use crate::daemon::server::DaemonServer;
 
@@ -47,18 +47,19 @@ fn main() {
 fn cli_to_command(cli: &Cli) -> anyhow::Result<Option<Command>> {
     let cmd = match &cli.command {
         Commands::Spawn(args) => Some(Command::Spawn {
-            command: args.command.clone(),
-            session_name: args.name.clone(),
-            cwd: args.cwd.clone().or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
+                command: args.command.clone(),
+                session_name: args.name.clone(),
+                cwd: args.cwd.clone().or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                }),
+                workspace: args.workspace.clone(),
+                term: args.xterm.term_value().to_string(),
+                colorterm: args.xterm.colorterm_value().map(String::from),
+                cols: args.geometry.map(|(c, _)| c),
+                rows: args.geometry.map(|(_, r)| r),
             }),
-            term: args.xterm.term_value().to_string(),
-            colorterm: args.xterm.colorterm_value().map(String::from),
-            cols: args.geometry.map(|(c, _)| c),
-            rows: args.geometry.map(|(_, r)| r),
-        }),
         Commands::Kill(args) => Some(Command::Kill {
             session: args.session.clone(),
         }),
@@ -67,6 +68,7 @@ fn cli_to_command(cli: &Cli) -> anyhow::Result<Option<Command>> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             Some(Command::Snapshot {
                 session: args.session.clone(),
+                workspace: args.workspace.clone(),
                 format: Some(match args.format {
                     crate::args::SnapshotFormat::Ansi => SnapshotFormat::Ansi,
                     crate::args::SnapshotFormat::Json => SnapshotFormat::Json,
@@ -77,6 +79,15 @@ fn cli_to_command(cli: &Cli) -> anyhow::Result<Option<Command>> {
                 render_features,
             })
         }
+        Commands::Diff(args) => match &args.command {
+            DiffCommands::Snapshot(diff) => Some(Command::DiffSnapshot {
+                session: diff.session.clone(),
+                workspace: diff.workspace.clone(),
+                baseline: diff.baseline.clone(),
+                before: diff.before.clone(),
+                after: diff.after.clone(),
+            }),
+        },
         Commands::Type(args) => Some(Command::Type {
             text: args.text.clone(),
             session: args.session.clone(),
@@ -233,4 +244,81 @@ async fn sigterm() {
 #[cfg(not(unix))]
 async fn sigterm() {
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_to_command;
+    use crate::args::Cli;
+    use agent_terminal_core::protocol::Command;
+    use clap::Parser;
+
+    #[test]
+    fn cli_to_command_passes_spawn_workspace_to_daemon_request() {
+        let cli = Cli::parse_from([
+            "agent-terminal",
+            "spawn",
+            "--workspace",
+            "/tmp/workspace",
+            "bash",
+        ]);
+
+        let command = cli_to_command(&cli)
+            .expect("spawn workspace should map")
+            .expect("spawn command should exist");
+
+        match command {
+            Command::Spawn { workspace, .. } => {
+                assert_eq!(workspace.as_deref(), Some("/tmp/workspace"));
+            }
+            other => panic!("expected spawn command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_to_command_passes_snapshot_workspace_to_daemon_request() {
+        let cli = Cli::parse_from([
+            "agent-terminal",
+            "snapshot",
+            "--workspace",
+            "/tmp/workspace",
+        ]);
+
+        let command = cli_to_command(&cli)
+            .expect("snapshot workspace should map")
+            .expect("snapshot command should exist");
+
+        match command {
+            Command::Snapshot { workspace, .. } => {
+                assert_eq!(workspace.as_deref(), Some("/tmp/workspace"));
+            }
+            other => panic!("expected snapshot command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_to_command_passes_diff_snapshot_to_daemon_request() {
+        let cli = Cli::parse_from(["agent-terminal", "diff", "snapshot"]);
+
+        let command = cli_to_command(&cli)
+            .expect("diff snapshot should map")
+            .expect("diff snapshot command should exist");
+
+        match command {
+            Command::DiffSnapshot {
+                session,
+                workspace,
+                baseline,
+                before,
+                after,
+            } => {
+                assert_eq!(session, None);
+                assert_eq!(workspace, None);
+                assert_eq!(baseline, None);
+                assert_eq!(before, None);
+                assert_eq!(after, None);
+            }
+            other => panic!("expected diff snapshot command, got {other:?}"),
+        }
+    }
 }

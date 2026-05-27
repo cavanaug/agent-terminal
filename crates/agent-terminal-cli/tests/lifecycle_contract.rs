@@ -113,3 +113,20 @@ fn m009_handoff_records_deferred_grammar_and_distribution_follow_up() {
         );
     }
 }
+
+#[test]
+fn readme_documents_workspace_saved_snapshot_diff_workflow() {
+    let readme = read_file("README.md");
+
+    for expected in [
+        "agent-terminal diff snapshot",
+        ".agent-terminal/snapshots",
+        "workspace",
+        "No prior saved snapshot exists",
+    ] {
+        assert!(
+            readme.contains(expected),
+            "README should include {expected:?}\n{readme}"
+        );
+    }
+}

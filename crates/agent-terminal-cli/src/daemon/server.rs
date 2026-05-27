@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agent_terminal_core::diff::{compute_snapshot_diff, NoBaselineResult, SnapshotRef};
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::{render_ansi_lines, RenderFeatures};
 use agent_terminal_core::input::encode_mouse_click_combined;
@@ -16,9 +17,12 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
+use chrono::Utc;
+use crate::daemon::history::{LoadedSnapshot, SavedSnapshotRecord, SnapshotHistory};
 use crate::daemon::paths;
 use crate::daemon::pty::TermSize;
 use crate::daemon::session::{SessionId, SessionManager, SnapshotOptions};
+use crate::daemon::workspace::{detect_git_root, resolve_workspace};
 
 /// Maximum number of concurrent client connections to prevent resource exhaustion.
 const MAX_CONNECTIONS: usize = 100;
@@ -511,6 +515,7 @@ async fn handle_request(
             command,
             session_name,
             cwd,
+            workspace,
             term,
             colorterm,
             cols,
@@ -523,6 +528,7 @@ async fn handle_request(
                     command,
                     session_name,
                     cwd,
+                    workspace,
                     term,
                     colorterm,
                     cols,
@@ -534,6 +540,7 @@ async fn handle_request(
 
         Command::Snapshot {
             session,
+            workspace,
             format,
             await_change,
             settle_ms,
@@ -545,12 +552,32 @@ async fn handle_request(
                 &sessions,
                 SnapshotRequest {
                     session,
+                    workspace,
                     format,
                     await_change,
                     settle_ms,
                     timeout_ms,
                     render_features,
                 },
+            )
+            .await
+        }
+
+        Command::DiffSnapshot {
+            session,
+            workspace,
+            baseline,
+            before,
+            after,
+        } => {
+            handle_diff_snapshot(
+                &request.id,
+                &sessions,
+                session,
+                workspace,
+                baseline,
+                before,
+                after,
             )
             .await
         }
@@ -598,6 +625,7 @@ struct SpawnRequest {
     command: Vec<String>,
     session_name: Option<String>,
     cwd: Option<String>,
+    workspace: Option<String>,
     term: String,
     colorterm: Option<String>,
     cols: Option<u16>,
@@ -614,6 +642,7 @@ async fn handle_spawn(
         command,
         session_name,
         cwd,
+        workspace,
         term,
         colorterm,
         cols,
@@ -635,9 +664,27 @@ async fn handle_spawn(
     }
 
     let size = build_spawn_term_size(cols, rows);
+    let anchor = cwd
+        .clone()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let resolved_workspace = match resolve_workspace(workspace.map(PathBuf::from), anchor, detect_git_root)
+    {
+        Ok(workspace) => workspace,
+        Err(error) => return Response::error(request_id, error),
+    };
 
     match sessions
-        .create_session(command.clone(), session_name, size, cwd, term, colorterm)
+        .create_session(
+            command.clone(),
+            session_name,
+            size,
+            cwd,
+            resolved_workspace,
+            term,
+            colorterm,
+        )
         .await
     {
         Ok(id) => {
@@ -690,6 +737,7 @@ const SNAPSHOT_POLL_INTERVAL_MS: u64 = 50;
 
 struct SnapshotRequest {
     session: Option<String>,
+    workspace: Option<String>,
     format: Option<SnapshotFormat>,
     await_change: Option<u64>,
     settle_ms: u64,
@@ -712,6 +760,7 @@ async fn handle_snapshot(
 
     let SnapshotRequest {
         session,
+        workspace,
         format,
         await_change,
         settle_ms,
@@ -727,7 +776,7 @@ async fn handle_snapshot(
 
     let format = format.unwrap_or(SnapshotFormat::Ansi);
     let with_elements = matches!(format, SnapshotFormat::Json);
-    let needs_hash = await_change.is_some() || settle_ms > 0 || matches!(format, SnapshotFormat::Json);
+    let needs_hash = true;
     let final_snapshot_options = SnapshotOptions {
         with_elements,
         with_content_hash: needs_hash,
@@ -849,6 +898,55 @@ async fn handle_snapshot(
         Err(e) => return Response::error(request_id, e),
     };
     let (cursor_row, cursor_col) = snapshot.cursor_pos;
+    let snapshot_id = sessions.next_snapshot_id();
+    let screen_state = ScreenState {
+        snapshot_id,
+        size: TerminalSize {
+            cols: snapshot.size.cols,
+            rows: snapshot.size.rows,
+        },
+        term: snapshot.term.clone(),
+        cursor: CursorState {
+            row: cursor_row,
+            col: cursor_col,
+            visible: snapshot.cursor_visible,
+        },
+        rows: snapshot.rows.clone(),
+        elements: snapshot.elements.clone(),
+        content_hash: snapshot.content_hash,
+        text: None,
+        style_map: None,
+        color_map: None,
+    };
+
+    let metadata = match sessions.session_metadata(&session_id).await {
+        Ok(metadata) => metadata,
+        Err(e) => return Response::error(request_id, e),
+    };
+    let effective_workspace = if let Some(dir) = workspace.as_ref() {
+        match resolve_workspace(
+            Some(PathBuf::from(dir)),
+            metadata.workspace.anchor.clone(),
+            detect_git_root,
+        ) {
+            Ok(workspace) => workspace,
+            Err(error) => return Response::error(request_id, error),
+        }
+    } else {
+        metadata.workspace.clone()
+    };
+    let history = SnapshotHistory::new(paths::history_root(&effective_workspace.root), 100);
+    if let Err(error) = history.save(SavedSnapshotRecord {
+        session_id: metadata.id.to_string(),
+        session_name: metadata.name.clone(),
+        workspace_root: effective_workspace.root.display().to_string(),
+        anchor_cwd: effective_workspace.anchor.display().to_string(),
+        captured_at: Utc::now(),
+        content_hash: screen_state.content_hash,
+        snapshot: screen_state.clone(),
+    }) {
+        return Response::error(request_id, error);
+    }
 
     match format {
         SnapshotFormat::Ansi => {
@@ -879,29 +977,181 @@ async fn handle_snapshot(
             )
         }
         SnapshotFormat::Json => {
-            let snapshot_id = sessions.next_snapshot_id();
-            let screen_state = ScreenState {
-                snapshot_id,
-                size: TerminalSize {
-                    cols: snapshot.size.cols,
-                    rows: snapshot.size.rows,
-                },
-                term: snapshot.term.clone(),
-                cursor: CursorState {
-                    row: cursor_row,
-                    col: cursor_col,
-                    visible: snapshot.cursor_visible,
-                },
-                rows: snapshot.rows,
-                elements: snapshot.elements,
-                content_hash: snapshot.content_hash,
-                // Legacy fields omitted in json format
-                text: None,
-                style_map: None,
-                color_map: None,
-            };
             Response::success(request_id, ResponseData::ScreenState(screen_state))
         }
+    }
+}
+
+async fn handle_diff_snapshot(
+    request_id: &str,
+    sessions: &SessionManager,
+    session: Option<String>,
+    workspace: Option<String>,
+    baseline: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+) -> Response {
+    if (before.is_some() && after.is_none()) || (before.is_none() && after.is_some()) {
+        return Response::error(
+            request_id,
+            ApiError::invalid_input_with_suggestion(
+                "--before and --after must be provided together",
+                "Provide both --before <file> and --after <file>, or omit both to diff against a live session",
+            ),
+        );
+    }
+    if baseline.is_some() && (before.is_some() || after.is_some()) {
+        return Response::error(
+            request_id,
+            ApiError::invalid_input_with_suggestion(
+                "--baseline cannot be combined with --before/--after",
+                "Use --baseline <file> for current-vs-file diff, or --before <file> --after <file> for file-to-file diff",
+            ),
+        );
+    }
+    if let (Some(before_path), Some(after_path)) = (before.as_ref(), after.as_ref()) {
+        return diff_two_saved_files(request_id, before_path, after_path);
+    }
+
+    let session_id = match sessions.resolve_session(session.as_deref()).await {
+        Ok(id) => id,
+        Err(e) => return Response::error(request_id, e),
+    };
+
+    let metadata = match sessions.session_metadata(&session_id).await {
+        Ok(metadata) => metadata,
+        Err(e) => return Response::error(request_id, e),
+    };
+
+    let effective_workspace = if let Some(dir) = workspace.as_ref() {
+        match resolve_workspace(
+            Some(PathBuf::from(dir)),
+            metadata.workspace.anchor.clone(),
+            detect_git_root,
+        ) {
+            Ok(ws) => ws,
+            Err(error) => return Response::error(request_id, error),
+        }
+    } else {
+        metadata.workspace.clone()
+    };
+
+    let snapshot = match sessions
+        .get_snapshot_data_with_options(
+            &session_id,
+            SnapshotOptions {
+                with_elements: true,
+                with_content_hash: true,
+                with_rows: true,
+                with_clusters: false,
+            },
+            RenderFeatures::full(),
+        )
+        .await
+    {
+        Ok(data) => data,
+        Err(e) => return Response::error(request_id, e),
+    };
+
+    let screen_state = ScreenState {
+        snapshot_id: sessions.next_snapshot_id(),
+        size: TerminalSize {
+            cols: snapshot.size.cols,
+            rows: snapshot.size.rows,
+        },
+        term: snapshot.term.clone(),
+        cursor: CursorState {
+            row: snapshot.cursor_pos.0,
+            col: snapshot.cursor_pos.1,
+            visible: snapshot.cursor_visible,
+        },
+        rows: snapshot.rows,
+        text: None,
+        elements: snapshot.elements,
+        content_hash: snapshot.content_hash,
+        style_map: None,
+        color_map: None,
+    };
+
+    let history = SnapshotHistory::new(paths::history_root(&effective_workspace.root), 100);
+    let session_key = metadata.name.as_deref().unwrap_or(metadata.id.0.as_str());
+    let baseline_loaded = if let Some(path) = baseline.as_ref() {
+        match history.load_file(Path::new(path)) {
+            Ok(loaded) => Some(loaded),
+            Err(error) => return Response::error(request_id, error),
+        }
+    } else {
+        match history.latest_for_session(session_key) {
+            Ok(loaded) => loaded,
+            Err(error) => return Response::error(request_id, error),
+        }
+    };
+
+    let captured_at = Utc::now();
+    let saved_after = match history.save(SavedSnapshotRecord {
+        session_id: metadata.id.to_string(),
+        session_name: metadata.name.clone(),
+        workspace_root: effective_workspace.root.display().to_string(),
+        anchor_cwd: effective_workspace.anchor.display().to_string(),
+        captured_at,
+        content_hash: screen_state.content_hash,
+        snapshot: screen_state.clone(),
+    }) {
+        Ok(saved) => saved,
+        Err(error) => return Response::error(request_id, error),
+    };
+
+    let after_ref = SnapshotRef {
+        path: saved_after.path.display().to_string(),
+        session_id: Some(metadata.id.to_string()),
+        session_name: metadata.name.clone(),
+        content_hash: screen_state.content_hash,
+        captured_at: saved_after.captured_at.to_rfc3339(),
+    };
+
+    let Some(before_loaded) = baseline_loaded else {
+        return Response::success(
+            request_id,
+            ResponseData::NoBaseline(NoBaselineResult {
+                reason: "No prior saved snapshot exists for this session in the resolved workspace"
+                    .to_string(),
+                saved_snapshot: after_ref,
+            }),
+        );
+    };
+
+    let mut diff = compute_snapshot_diff(&before_loaded.record.snapshot, &screen_state);
+    diff.before_snapshot = snapshot_ref_from_loaded(&before_loaded);
+    diff.after_snapshot = after_ref;
+
+    Response::success(request_id, ResponseData::SnapshotDiff(diff))
+}
+
+fn diff_two_saved_files(request_id: &str, before_path: &str, after_path: &str) -> Response {
+    let history = SnapshotHistory::new(PathBuf::new(), 100);
+    let before_loaded = match history.load_file(Path::new(before_path)) {
+        Ok(loaded) => loaded,
+        Err(error) => return Response::error(request_id, error),
+    };
+    let after_loaded = match history.load_file(Path::new(after_path)) {
+        Ok(loaded) => loaded,
+        Err(error) => return Response::error(request_id, error),
+    };
+
+    let mut diff = compute_snapshot_diff(&before_loaded.record.snapshot, &after_loaded.record.snapshot);
+    diff.before_snapshot = snapshot_ref_from_loaded(&before_loaded);
+    diff.after_snapshot = snapshot_ref_from_loaded(&after_loaded);
+
+    Response::success(request_id, ResponseData::SnapshotDiff(diff))
+}
+
+fn snapshot_ref_from_loaded(loaded: &LoadedSnapshot) -> SnapshotRef {
+    SnapshotRef {
+        path: loaded.path.display().to_string(),
+        session_id: Some(loaded.record.session_id.clone()),
+        session_name: loaded.record.session_name.clone(),
+        content_hash: loaded.record.content_hash,
+        captured_at: loaded.record.captured_at.to_rfc3339(),
     }
 }
 
@@ -1406,6 +1656,8 @@ mod tests {
     use super::*;
     use agent_terminal_core::error::ErrorCode;
     use agent_terminal_core::protocol::Command;
+    use agent_terminal_core::snapshot::{RowEntry, TerminalSize};
+    use crate::daemon::history::history_session_dir_name;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
@@ -1565,6 +1817,776 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_json_auto_saves_into_workspace_history() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let socket_path = workspace.path().join("history-test.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+
+        let spawn_request = Request {
+            id: "spawn-history".to_string(),
+            command: Command::Spawn {
+                command: vec!["echo".to_string(), "persist me".to_string()],
+                session_name: Some("persist-test".to_string()),
+                cwd: Some(workspace.path().display().to_string()),
+                workspace: None,
+                term: "xterm-256color".into(),
+                colorterm: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&spawn_request).unwrap().as_bytes())
+            .await
+            .expect("write spawn");
+        writer.write_all(b"\n").await.expect("newline");
+        writer.flush().await.expect("flush spawn");
+
+        let mut response_line = String::new();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("spawn timeout")
+            .expect("spawn read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let snapshot_request = Request {
+            id: "snap-history".to_string(),
+            command: Command::Snapshot {
+                session: Some("persist-test".to_string()),
+                workspace: None,
+                format: Some(SnapshotFormat::Json),
+                await_change: None,
+                settle_ms: 0,
+                timeout_ms: 30000,
+                render_features: RenderFeatures::full(),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&snapshot_request).unwrap().as_bytes())
+            .await
+            .expect("write snapshot");
+        writer
+            .write_all(b"\n")
+            .await
+            .expect("snapshot newline");
+        writer.flush().await.expect("snapshot flush");
+
+        response_line.clear();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("snapshot timeout")
+            .expect("snapshot read");
+
+        let saved_root = workspace
+            .path()
+            .join(".agent-terminal")
+            .join("snapshots")
+            .join(history_session_dir_name("persist-test"));
+        assert!(saved_root.exists(), "snapshot history dir should exist");
+        let entries = std::fs::read_dir(&saved_root)
+            .expect("read saved history")
+            .count();
+        assert!(entries >= 1, "snapshot history should contain at least one file");
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn spawn_workspace_override_binds_history_to_explicit_workspace() {
+        let cwd_workspace = tempfile::tempdir().expect("cwd tempdir");
+        let explicit_workspace = tempfile::tempdir().expect("explicit tempdir");
+        let socket_path = cwd_workspace.path().join("workspace-override.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+
+        let spawn_request = Request {
+            id: "spawn-explicit-workspace".to_string(),
+            command: Command::Spawn {
+                command: vec!["echo".to_string(), "persist override".to_string()],
+                session_name: Some("override-test".to_string()),
+                cwd: Some(cwd_workspace.path().display().to_string()),
+                workspace: Some(explicit_workspace.path().display().to_string()),
+                term: "xterm-256color".into(),
+                colorterm: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&spawn_request).unwrap().as_bytes())
+            .await
+            .expect("write spawn");
+        writer.write_all(b"\n").await.expect("newline");
+        writer.flush().await.expect("flush spawn");
+
+        let mut response_line = String::new();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("spawn timeout")
+            .expect("spawn read");
+
+        let spawn_response: Response =
+            serde_json::from_str(&response_line).expect("parse spawn response");
+        assert!(spawn_response.success, "spawn should succeed with explicit workspace");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let snapshot_request = Request {
+            id: "snap-explicit-workspace".to_string(),
+            command: Command::Snapshot {
+                session: Some("override-test".to_string()),
+                workspace: None,
+                format: Some(SnapshotFormat::Json),
+                await_change: None,
+                settle_ms: 0,
+                timeout_ms: 30000,
+                render_features: RenderFeatures::full(),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&snapshot_request).unwrap().as_bytes())
+            .await
+            .expect("write snapshot");
+        writer.write_all(b"\n").await.expect("snapshot newline");
+        writer.flush().await.expect("snapshot flush");
+
+        response_line.clear();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("snapshot timeout")
+            .expect("snapshot read");
+
+        let explicit_saved_root = explicit_workspace
+            .path()
+            .join(".agent-terminal")
+            .join("snapshots")
+            .join(history_session_dir_name("override-test"));
+        let cwd_saved_root = cwd_workspace
+            .path()
+            .join(".agent-terminal")
+            .join("snapshots")
+            .join(history_session_dir_name("override-test"));
+
+        assert!(
+            explicit_saved_root.exists(),
+            "history should be saved under explicit workspace"
+        );
+        assert!(
+            !cwd_saved_root.exists(),
+            "history should not be saved under cwd-derived workspace when explicit override is provided"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_ansi_auto_saves_into_workspace_history() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let socket_path = workspace.path().join("ansi-history-test.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+
+        let spawn_request = Request {
+            id: "spawn-ansi-history".to_string(),
+            command: Command::Spawn {
+                command: vec!["echo".to_string(), "ansi persist me".to_string()],
+                session_name: Some("ansi-persist-test".to_string()),
+                cwd: Some(workspace.path().display().to_string()),
+                workspace: None,
+                term: "xterm-256color".into(),
+                colorterm: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&spawn_request).unwrap().as_bytes())
+            .await
+            .expect("write spawn");
+        writer.write_all(b"\n").await.expect("newline");
+        writer.flush().await.expect("flush spawn");
+
+        let mut response_line = String::new();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("spawn timeout")
+            .expect("spawn read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let snapshot_request = Request {
+            id: "snap-ansi-history".to_string(),
+            command: Command::Snapshot {
+                session: Some("ansi-persist-test".to_string()),
+                workspace: None,
+                format: Some(SnapshotFormat::Ansi),
+                await_change: None,
+                settle_ms: 0,
+                timeout_ms: 30000,
+                render_features: RenderFeatures::full(),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&snapshot_request).unwrap().as_bytes())
+            .await
+            .expect("write snapshot");
+        writer.write_all(b"\n").await.expect("snapshot newline");
+        writer.flush().await.expect("snapshot flush");
+
+        response_line.clear();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("snapshot timeout")
+            .expect("snapshot read");
+
+        let snap_response: Response =
+            serde_json::from_str(&response_line).expect("parse snapshot response");
+        assert!(snap_response.success, "ansi snapshot should succeed");
+
+        let saved_root = workspace
+            .path()
+            .join(".agent-terminal")
+            .join("snapshots")
+            .join(history_session_dir_name("ansi-persist-test"));
+        assert!(saved_root.exists(), "snapshot history dir should exist for ansi snapshot");
+        let entries = std::fs::read_dir(&saved_root)
+            .expect("read saved history")
+            .count();
+        assert!(entries >= 1, "ansi snapshot history should contain at least one file");
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_ansi_dedupes_identical_and_persists_changed_snapshots() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let socket_path = workspace.path().join("ansi-dedupe-test.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+
+        let spawn_request = Request {
+            id: "spawn-ansi-dedupe".to_string(),
+            command: Command::Spawn {
+                command: vec!["cat".to_string()],
+                session_name: Some("ansi-dedupe-test".to_string()),
+                cwd: Some(workspace.path().display().to_string()),
+                workspace: None,
+                term: "xterm-256color".into(),
+                colorterm: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&spawn_request).unwrap().as_bytes())
+            .await
+            .expect("write spawn");
+        writer.write_all(b"\n").await.expect("newline");
+        writer.flush().await.expect("flush spawn");
+
+        let mut response_line = String::new();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("spawn timeout")
+            .expect("spawn read");
+
+        let snapshot_request = Request {
+            id: "snap-ansi-dedupe-1".to_string(),
+            command: Command::Snapshot {
+                session: Some("ansi-dedupe-test".to_string()),
+                workspace: None,
+                format: Some(SnapshotFormat::Ansi),
+                await_change: None,
+                settle_ms: 0,
+                timeout_ms: 30000,
+                render_features: RenderFeatures::full(),
+            },
+        };
+
+        for snapshot_id in ["snap-ansi-dedupe-1", "snap-ansi-dedupe-2"] {
+            let request = Request {
+                id: snapshot_id.to_string(),
+                command: snapshot_request.command.clone(),
+            };
+            writer
+                .write_all(serde_json::to_string(&request).unwrap().as_bytes())
+                .await
+                .expect("write snapshot");
+            writer.write_all(b"\n").await.expect("snapshot newline");
+            writer.flush().await.expect("snapshot flush");
+
+            response_line.clear();
+            timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+                .await
+                .expect("snapshot timeout")
+                .expect("snapshot read");
+        }
+
+        let saved_root = workspace
+            .path()
+            .join(".agent-terminal")
+            .join("snapshots")
+            .join(history_session_dir_name("ansi-dedupe-test"));
+        assert_eq!(
+            std::fs::read_dir(&saved_root).expect("read saved history").count(),
+            1,
+            "identical ANSI snapshots should dedupe"
+        );
+
+        let type_request = Request {
+            id: "type-ansi-dedupe".to_string(),
+            command: Command::Type {
+                text: "changed\n".to_string(),
+                session: Some("ansi-dedupe-test".to_string()),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&type_request).unwrap().as_bytes())
+            .await
+            .expect("write type");
+        writer.write_all(b"\n").await.expect("type newline");
+        writer.flush().await.expect("type flush");
+
+        response_line.clear();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("type timeout")
+            .expect("type read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let changed_snapshot_request = Request {
+            id: "snap-ansi-dedupe-3".to_string(),
+            command: snapshot_request.command,
+        };
+        writer
+            .write_all(serde_json::to_string(&changed_snapshot_request).unwrap().as_bytes())
+            .await
+            .expect("write changed snapshot");
+        writer.write_all(b"\n").await.expect("changed newline");
+        writer.flush().await.expect("changed flush");
+
+        response_line.clear();
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("changed timeout")
+            .expect("changed read");
+
+        assert_eq!(
+            std::fs::read_dir(&saved_root).expect("read saved history").count(),
+            2,
+            "changed ANSI snapshot should create a second history file"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[tokio::test]
+    async fn diff_snapshot_returns_no_baseline_for_first_saved_snapshot() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let socket_path = workspace.path().join("diff-no-baseline.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut response_line = String::new();
+
+        let spawn_request = Request {
+            id: "spawn-diff-no-baseline".to_string(),
+            command: Command::Spawn {
+                command: vec!["echo".to_string(), "baseline me".to_string()],
+                session_name: Some("diff-shell".to_string()),
+                cwd: Some(workspace.path().display().to_string()),
+                workspace: None,
+                term: "xterm-256color".into(),
+                colorterm: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&spawn_request).unwrap().as_bytes())
+            .await
+            .expect("write spawn");
+        writer.write_all(b"\n").await.expect("spawn newline");
+        writer.flush().await.expect("spawn flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("spawn timeout")
+            .expect("spawn read");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        response_line.clear();
+
+        let diff_request = Request {
+            id: "diff-no-baseline".to_string(),
+            command: Command::DiffSnapshot {
+                session: Some("diff-shell".to_string()),
+                workspace: None,
+                baseline: None,
+                before: None,
+                after: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&diff_request).unwrap().as_bytes())
+            .await
+            .expect("write diff");
+        writer.write_all(b"\n").await.expect("diff newline");
+        writer.flush().await.expect("diff flush");
+
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("diff timeout")
+            .expect("diff read");
+        let response: Response = serde_json::from_str(&response_line).expect("parse diff response");
+        assert!(response.success);
+
+        match response.data {
+            Some(ResponseData::NoBaseline(result)) => {
+                assert!(!result.saved_snapshot.path.is_empty());
+                assert!(result.reason.contains("No prior saved snapshot exists"));
+            }
+            other => panic!("expected no baseline response, got {other:?}"),
+        }
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&pid_path);
+    }
+
+    #[tokio::test]
+    async fn diff_snapshot_compares_against_previous_saved_snapshot() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let socket_path = workspace.path().join("diff-changed.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut response_line = String::new();
+
+        let spawn_request = Request {
+            id: "spawn-diff-changed".to_string(),
+            command: Command::Spawn {
+                command: vec![
+                    "env".to_string(),
+                    "PS1=agent-terminal> ".to_string(),
+                    "bash".to_string(),
+                    "--noprofile".to_string(),
+                    "--norc".to_string(),
+                    "-i".to_string(),
+                ],
+                session_name: Some("diff-shell".to_string()),
+                cwd: Some(workspace.path().display().to_string()),
+                workspace: None,
+                term: "xterm-256color".into(),
+                colorterm: None,
+                cols: None,
+                rows: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&spawn_request).unwrap().as_bytes())
+            .await
+            .expect("write spawn");
+        writer.write_all(b"\n").await.expect("spawn newline");
+        writer.flush().await.expect("spawn flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("spawn timeout")
+            .expect("spawn read");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        response_line.clear();
+
+        let snapshot_request = Request {
+            id: "baseline-snapshot".to_string(),
+            command: Command::Snapshot {
+                session: Some("diff-shell".to_string()),
+                workspace: None,
+                format: Some(SnapshotFormat::Json),
+                await_change: None,
+                settle_ms: 0,
+                timeout_ms: 30000,
+                render_features: RenderFeatures::full(),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&snapshot_request).unwrap().as_bytes())
+            .await
+            .expect("write baseline snapshot");
+        writer.write_all(b"\n").await.expect("baseline newline");
+        writer.flush().await.expect("baseline flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("baseline timeout")
+            .expect("baseline read");
+
+        response_line.clear();
+        let type_request = Request {
+            id: "type-change".to_string(),
+            command: Command::Type {
+                text: "printf 'after diff\\n'".to_string(),
+                session: Some("diff-shell".to_string()),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&type_request).unwrap().as_bytes())
+            .await
+            .expect("write type");
+        writer.write_all(b"\n").await.expect("type newline");
+        writer.flush().await.expect("type flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("type timeout")
+            .expect("type read");
+
+        response_line.clear();
+        let key_request = Request {
+            id: "press-enter".to_string(),
+            command: Command::Key {
+                key: "Enter".to_string(),
+                delay_ms: 0,
+                session: Some("diff-shell".to_string()),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&key_request).unwrap().as_bytes())
+            .await
+            .expect("write key");
+        writer.write_all(b"\n").await.expect("key newline");
+        writer.flush().await.expect("key flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("key timeout")
+            .expect("key read");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        response_line.clear();
+
+        let diff_request = Request {
+            id: "diff-changed".to_string(),
+            command: Command::DiffSnapshot {
+                session: Some("diff-shell".to_string()),
+                workspace: None,
+                baseline: None,
+                before: None,
+                after: None,
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&diff_request).unwrap().as_bytes())
+            .await
+            .expect("write diff");
+        writer.write_all(b"\n").await.expect("diff newline");
+        writer.flush().await.expect("diff flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("diff timeout")
+            .expect("diff read");
+
+        let response: Response = serde_json::from_str(&response_line).expect("parse diff response");
+        assert!(response.success);
+        match response.data {
+            Some(ResponseData::SnapshotDiff(diff)) => {
+                assert!(diff.changed);
+                assert!(!diff.row_changes.is_empty());
+                assert!(diff.content_hash_changed);
+            }
+            other => panic!("expected snapshot diff response, got {other:?}"),
+        }
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&pid_path);
+    }
+
+    #[tokio::test]
+    async fn diff_snapshot_file_to_file_mode_does_not_require_live_session() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let socket_path = workspace.path().join("diff-file.sock");
+        let pid_path = socket_path.with_extension("pid");
+
+        let before_record = SavedSnapshotRecord {
+            session_id: "fixture".to_string(),
+            session_name: Some("fixture".to_string()),
+            workspace_root: workspace.path().display().to_string(),
+            anchor_cwd: workspace.path().display().to_string(),
+            captured_at: Utc::now(),
+            content_hash: Some(1),
+            snapshot: ScreenState {
+                snapshot_id: 1,
+                size: TerminalSize { cols: 80, rows: 24 },
+                term: "xterm-256color".to_string(),
+                cursor: CursorState {
+                    row: 0,
+                    col: 0,
+                    visible: true,
+                },
+                rows: Some(vec![RowEntry {
+                    r: 0,
+                    t: "before".to_string(),
+                    spans: vec![],
+                }]),
+                text: None,
+                elements: Some(vec![]),
+                content_hash: Some(1),
+                style_map: None,
+                color_map: None,
+            },
+        };
+        let after_record = SavedSnapshotRecord {
+            session_id: "fixture".to_string(),
+            session_name: Some("fixture".to_string()),
+            workspace_root: workspace.path().display().to_string(),
+            anchor_cwd: workspace.path().display().to_string(),
+            captured_at: Utc::now(),
+            content_hash: Some(2),
+            snapshot: ScreenState {
+                snapshot_id: 2,
+                size: TerminalSize { cols: 80, rows: 24 },
+                term: "xterm-256color".to_string(),
+                cursor: CursorState {
+                    row: 0,
+                    col: 0,
+                    visible: true,
+                },
+                rows: Some(vec![RowEntry {
+                    r: 0,
+                    t: "after".to_string(),
+                    spans: vec![],
+                }]),
+                text: None,
+                elements: Some(vec![]),
+                content_hash: Some(2),
+                style_map: None,
+                color_map: None,
+            },
+        };
+
+        let before_path = workspace.path().join("before.json");
+        let after_path = workspace.path().join("after.json");
+        std::fs::write(&before_path, serde_json::to_vec_pretty(&before_record).unwrap())
+            .expect("write before fixture");
+        std::fs::write(&after_path, serde_json::to_vec_pretty(&after_record).unwrap())
+            .expect("write after fixture");
+
+        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+            .await
+            .expect("bind server");
+        let server_handle = tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(5), server.run()).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stream = UnixStream::connect(&socket_path).await.expect("connect");
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut response_line = String::new();
+
+        let diff_request = Request {
+            id: "diff-files".to_string(),
+            command: Command::DiffSnapshot {
+                session: None,
+                workspace: None,
+                baseline: None,
+                before: Some(before_path.display().to_string()),
+                after: Some(after_path.display().to_string()),
+            },
+        };
+        writer
+            .write_all(serde_json::to_string(&diff_request).unwrap().as_bytes())
+            .await
+            .expect("write diff request");
+        writer.write_all(b"\n").await.expect("diff newline");
+        writer.flush().await.expect("diff flush");
+        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
+            .await
+            .expect("diff timeout")
+            .expect("diff read");
+
+        let response: Response = serde_json::from_str(&response_line).expect("parse diff response");
+        assert!(response.success);
+        match response.data {
+            Some(ResponseData::SnapshotDiff(diff)) => {
+                assert!(diff.changed);
+                assert!(diff.content_hash_changed);
+                assert_eq!(diff.row_changes.len(), 1);
+            }
+            other => panic!("expected snapshot diff response, got {other:?}"),
+        }
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&pid_path);
+    }
+
+    #[tokio::test]
     async fn test_spawn_and_snapshot() {
         // Use a temp socket path
         let temp_dir = std::env::temp_dir();
@@ -1596,6 +2618,7 @@ mod tests {
                 command: vec!["echo".to_string(), "hello from test".to_string()],
                 session_name: Some("test-snap".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -1629,6 +2652,7 @@ mod tests {
             id: "snap-1".to_string(),
             command: Command::Snapshot {
                 session: Some("test-snap".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Ansi),
                 await_change: None,
                 settle_ms: 0,
@@ -1707,6 +2731,7 @@ mod tests {
                 command: vec!["echo".to_string(), "full format test".to_string()],
                 session_name: Some("full-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -1734,6 +2759,7 @@ mod tests {
             id: "snap-full".to_string(),
             command: Command::Snapshot {
                 session: Some("full-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Json),
                 await_change: None,
                 settle_ms: 0,
@@ -1829,6 +2855,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("type-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -1886,6 +2913,7 @@ mod tests {
             id: "snap-1".to_string(),
             command: Command::Snapshot {
                 session: Some("type-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Ansi),
                 await_change: None,
                 settle_ms: 0,
@@ -1952,6 +2980,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("key-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2116,6 +3145,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("click-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2216,6 +3246,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("scroll-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2328,6 +3359,7 @@ mod tests {
                 command: vec!["echo".to_string(), "hello world marker".to_string()],
                 session_name: Some("waitfor-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2426,6 +3458,7 @@ mod tests {
                 command: vec!["echo".to_string(), "version 1.2.3 ready".to_string()],
                 session_name: Some("waitfor-re-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2523,6 +3556,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("waitfor-to-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2618,6 +3652,7 @@ mod tests {
                 command: vec!["echo".to_string(), "test".to_string()],
                 session_name: Some("waitfor-bad-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2713,6 +3748,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("await-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2740,6 +3776,7 @@ mod tests {
             id: "snap-baseline".to_string(),
             command: Command::Snapshot {
                 session: Some("await-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Json),
                 await_change: None,
                 settle_ms: 0,
@@ -2795,6 +3832,7 @@ mod tests {
             id: "snap-await".to_string(),
             command: Command::Snapshot {
                 session: Some("await-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Json),
                 await_change: Some(baseline_hash),
                 settle_ms: 50,
@@ -2882,6 +3920,7 @@ mod tests {
                 command: vec!["cat".to_string()],
                 session_name: Some("await-timeout-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -2908,6 +3947,7 @@ mod tests {
             id: "snap-await-timeout-baseline".to_string(),
             command: Command::Snapshot {
                 session: Some("await-timeout-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Json),
                 await_change: None,
                 settle_ms: 0,
@@ -2940,6 +3980,7 @@ mod tests {
             id: "snap-await-timeout".to_string(),
             command: Command::Snapshot {
                 session: Some("await-timeout-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Json),
                 await_change: Some(baseline_hash),
                 settle_ms: 0,
@@ -3011,6 +4052,7 @@ mod tests {
                 command: vec!["pwd".to_string()],
                 session_name: Some("bad-cwd-test".to_string()),
                 cwd: Some("/nonexistent/path/that/does/not/exist".to_string()),
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -3091,6 +4133,7 @@ mod tests {
                 ],
                 session_name: Some("elem-test".to_string()),
                 cwd: None,
+                workspace: None,
                 term: "xterm-256color".into(),
                 colorterm: None,
                 cols: None,
@@ -3119,6 +4162,7 @@ mod tests {
             id: "snap-elem".to_string(),
             command: Command::Snapshot {
                 session: Some("elem-test".to_string()),
+                workspace: None,
                 format: Some(SnapshotFormat::Json),
                 await_change: None,
                 settle_ms: 0,

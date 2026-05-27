@@ -13,8 +13,8 @@ allowed-tools: Bash(agent-terminal:*)
 ```bash
 # CORRECT - flags before command/arguments
 agent-terminal spawn --name myapp vim file.txt
-agent-terminal key -s myapp Enter
-agent-terminal snapshot -s myapp --format text
+agent-terminal press -s myapp Enter
+agent-terminal snapshot -s myapp --format json --render text
 
 # WRONG - flags after command (they get passed to the app, not agent-terminal!)
 agent-terminal spawn vim file.txt --name myapp   # FAILS: --name goes to vim
@@ -28,23 +28,24 @@ This is the #1 cause of agent failures. When in doubt: **flags first, then comma
 ## Quick start
 
 ```bash
-agent-terminal spawn vim file.txt        # Start TUI app in managed session
-agent-terminal wait-for "file.txt"       # Wait for app to be ready
-agent-terminal snapshot                  # Get screen state with UI elements
-agent-terminal key i                     # Enter insert mode
-agent-terminal type "Hello, World!"      # Type text
-agent-terminal key Escape                # Exit insert mode
-agent-terminal kill                      # End session
+agent-terminal spawn --name shell env PS1='agent-terminal> ' bash --noprofile --norc -i
+agent-terminal wait -s shell "agent-terminal> "
+HASH=$(agent-terminal snapshot -s shell --format json | jq -r '.content_hash')
+agent-terminal type -s shell "printf 'Hello, World!\n'"
+agent-terminal press -s shell Enter
+agent-terminal snapshot -s shell --await-change "$HASH" --settle 100
+agent-terminal diff snapshot -s shell
+agent-terminal kill -s shell
 ```
 
 ## Core workflow
 
 1. **Spawn**: `agent-terminal spawn <command>` starts the app in a background PTY
-2. **Wait**: `agent-terminal wait-for <text>` ensures the app is ready
-3. **Snapshot**: `agent-terminal snapshot` returns screen state with detected UI elements
+2. **Wait**: `agent-terminal wait <text>` ensures the app is ready
+3. **Snapshot**: `agent-terminal snapshot` returns screen state with detected UI elements and auto-saves it into workspace history
 4. **Understand**: Parse `elements[]` to identify buttons, inputs, toggles
-5. **Interact**: Use keyboard commands (`key`, `type`) to navigate and interact
-6. **Re-snapshot**: Check `content_hash` to detect screen changes
+5. **Interact**: Use keyboard commands (`press`, `type`) to navigate and interact
+6. **Diff**: Use `agent-terminal diff snapshot` to compare current terminal state against the prior saved snapshot for the same session
 
 ## Commands
 
@@ -64,23 +65,27 @@ agent-terminal examples                  # Show end-to-end workflow example
 ### Screen capture
 
 ```bash
-agent-terminal snapshot                  # Full JSON with text content and elements
-agent-terminal snapshot --format compact # JSON without text field
-agent-terminal snapshot --format text    # Plain text with cursor indicator
-agent-terminal snapshot -s myapp         # Snapshot specific session
+agent-terminal snapshot                                  # ANSI output (default)
+agent-terminal snapshot --format json                    # JSON rows for agent/LLM consumption
+agent-terminal snapshot --format json --render text      # Minimal tokens: text only
+agent-terminal snapshot --format json --render text,color  # Text + colors, no style attrs
+agent-terminal snapshot -s myapp                         # Snapshot specific session
 
-# Render modes control style/color fidelity
-agent-terminal snapshot --render basic   # Text only
-agent-terminal snapshot --render styled  # Adds style_map (bold, italic, underline)
-agent-terminal snapshot --render color   # Adds style_map + color_map (default)
+# Auto-saved snapshot history lives under the resolved workspace
+# <workspace>/.agent-terminal/snapshots/<session>/...
 
-# ANSI text output — visually recreates the terminal screen
-agent-terminal snapshot --format text --render color   # ANSI-styled text with colors
-agent-terminal snapshot --format text --render styled  # ANSI text, text attributes only
+# Compare current state against the previous saved snapshot
+agent-terminal diff snapshot -s myapp
+
+# Compare current state against an explicit saved baseline file
+agent-terminal diff snapshot -s myapp --baseline /tmp/base.json
+
+# Compare two saved snapshots without a live session
+agent-terminal diff snapshot --before /tmp/before.json --after /tmp/after.json
 
 # Wait for screen to change (eliminates need for sleep!)
-HASH=$(agent-terminal snapshot | jq '.content_hash')
-agent-terminal key Enter
+HASH=$(agent-terminal snapshot --format json | jq '.content_hash')
+agent-terminal press Enter
 agent-terminal snapshot --await-change $HASH           # Block until screen changes
 agent-terminal snapshot --await-change $HASH --settle 50  # Wait for 50ms stability
 ```
@@ -91,20 +96,20 @@ agent-terminal snapshot --await-change $HASH --settle 50  # Wait for 50ms stabil
 agent-terminal type "hello"              # Type text at cursor
 agent-terminal type -s myapp "text"      # Type in specific session
 
-agent-terminal key Enter                 # Press Enter
-agent-terminal key Ctrl+C                # Send interrupt
-agent-terminal key Escape                # Send Escape
-agent-terminal key Tab                   # Send Tab
-agent-terminal key F1                    # Function key
-agent-terminal key Alt+F                 # Alt combination
-agent-terminal key Up                    # Arrow key
-agent-terminal key -s myapp Ctrl+S       # Key in specific session
+agent-terminal press Enter               # Press Enter
+agent-terminal press Control+C           # Send interrupt
+agent-terminal press Escape              # Send Escape
+agent-terminal press Tab                 # Send Tab
+agent-terminal press F1                  # Function key
+agent-terminal press Meta+F              # Meta combination
+agent-terminal press ArrowUp             # Arrow key
+agent-terminal press -s myapp Control+S  # Key in specific session
 
 # Key sequences (space-separated, sent in order)
-agent-terminal key "Ctrl+X m"            # Emacs chord: Ctrl+X then m
-agent-terminal key "Escape : w q Enter"  # vim :wq sequence
-agent-terminal key "a b c" --delay 50    # Send a, b, c with 50ms delay
-agent-terminal key -s myapp "Tab Tab Enter"  # Sequence in specific session
+agent-terminal press "Control+X m"        # Emacs chord: Control+X then m
+agent-terminal press "Escape : w q Enter" # vim :wq sequence
+agent-terminal press "a b c" --delay 50   # Send a, b, c with 50ms delay
+agent-terminal press -s myapp "Tab Tab Enter"  # Sequence in specific session
 ```
 
 ### Interaction
@@ -123,10 +128,10 @@ agent-terminal scroll up 10 -s myapp     # Scroll in specific session
 agent-terminal resize 120 40             # Resize terminal to 120 cols x 40 rows
 agent-terminal resize 80 24 -s myapp     # Resize specific session
 
-agent-terminal wait-for "Ready"          # Wait for text to appear (30s default)
-agent-terminal wait-for "Error" -r       # Wait for regex pattern
-agent-terminal wait-for "Done" -t 5000   # Wait with 5s timeout
-agent-terminal wait-for "~" -s editor    # Wait in specific session
+agent-terminal wait "Ready"              # Wait for text to appear (30s default)
+agent-terminal wait "Error" --regex      # Wait for regex pattern
+agent-terminal wait "Done" -t 5000       # Wait with 5s timeout
+agent-terminal wait "~" -s editor        # Wait in specific session
 ```
 
 ## Global options
@@ -134,10 +139,11 @@ agent-terminal wait-for "~" -s editor    # Wait in specific session
 | Option | Description |
 |--------|-------------|
 | `-s, --session <name>` | Target specific session (default: "default") |
-| `--format <fmt>` | Snapshot format: full, compact, text |
-| `--render <mode>` | Render mode: basic (text only), styled (text attrs), color (full color) |
-| `-t, --timeout <ms>` | Timeout for wait-for and await-change (default: 30000) |
-| `-r, --regex` | Treat wait-for pattern as regex |
+| `--format <fmt>` | Snapshot format: ansi or json |
+| `--render <features>` | Render features: text, style, color |
+| `--workspace <dir>` | Override the workspace used for snapshot history or diff |
+| `-t, --timeout <ms>` | Timeout for wait and await-change (default: 30000) |
+| `-r, --regex` | Treat wait pattern as regex |
 | `--name <name>` | Session name for spawn command |
 | `--delay <ms>` | Delay between keys in a sequence (default: 0, max: 10000) |
 | `--await-change <hash>` | Block snapshot until content_hash differs |
@@ -153,14 +159,18 @@ RUST_LOG="debug"                  # Enable debug logging
 
 ## Snapshot Output
 
-The `snapshot` command returns structured JSON with detected UI elements:
+The `snapshot --format json` command returns structured JSON with detected UI elements:
 
 ```json
 {
   "snapshot_id": 42,
   "size": { "cols": 80, "rows": 24 },
   "cursor": { "row": 5, "col": 10, "visible": true },
-  "text": "Settings:\n  [x] Notifications  [ ] Dark mode\n  [Save]  [Cancel]",
+  "rows": [
+    { "r": 0, "t": "Settings:" },
+    { "r": 1, "t": "  [x] Notifications  [ ] Dark mode" },
+    { "r": 2, "t": "  [Save]  [Cancel]" }
+  ],
   "elements": [
     { "kind": "toggle", "row": 1, "col": 2, "width": 3, "text": "[x]", "confidence": 1.0, "checked": true },
     { "kind": "toggle", "row": 1, "col": 20, "width": 3, "text": "[ ]", "confidence": 1.0, "checked": false },
@@ -171,19 +181,9 @@ The `snapshot` command returns structured JSON with detected UI elements:
 }
 ```
 
-With `--render styled` or `--render color`, the Full JSON snapshot also includes `style_map` and/or `color_map`:
+JSON rows can include optional style spans when `--render` includes `style` and/or `color`.
 
-```json
-{
-  "style_map": [{ "r": 0, "c": 0, "l": 9, "s": { "b": true } }],
-  "color_map": [{ "r": 0, "c": 0, "l": 14, "s": { "fg": 1 } }]
-}
-```
-
-**Style keys:** `b` (bold), `i` (italic), `d` (dim), `u` (underline), `v` (inverse)
-**Color values:** indexed (0-7), extended (8-255), RGB (`"#rrggbb"`)
-
-Use `--format text` for a plain text view with cursor indicator:
+Use default `snapshot` output for an ANSI text view with cursor indicator:
 
 ```
 --- Terminal 80x24 | Cursor: (5, 10) ---
@@ -233,10 +233,10 @@ agent-terminal automatically detects interactive UI elements in terminal applica
 
 ```bash
 # Capture baseline hash
-HASH=$(agent-terminal snapshot | jq '.content_hash')
+HASH=$(agent-terminal snapshot --format json | jq '.content_hash')
 
 # Perform action
-agent-terminal key Enter
+agent-terminal press Enter
 
 # Wait for screen to change (blocks until hash differs)
 agent-terminal snapshot --await-change $HASH
@@ -267,7 +267,7 @@ HASH=$(agent-terminal snapshot -s myapp | jq -r '.content_hash')
 
 # 2. Type prompt and submit
 agent-terminal type -s myapp "write me a poem about ai agents"
-agent-terminal key -s myapp Enter
+agent-terminal press -s myapp Enter
 
 # 3. Wait for streaming response to complete
 #    - Use longer settle (2-3s) since AI apps pause between chunks
@@ -276,7 +276,7 @@ agent-terminal snapshot -s myapp --await-change "$HASH" --settle 3000 -t 60000
 
 # 4. Response may be scrolled - scroll up if needed to see full output
 agent-terminal scroll -s myapp up 10
-agent-terminal snapshot -s myapp --format text
+agent-terminal snapshot -s myapp --format json --render text
 ```
 
 **Key parameters for streaming:**
@@ -290,14 +290,14 @@ For manual polling (not recommended), use `content_hash` directly:
 
 ```bash
 # Get initial state
-SNAP1=$(agent-terminal snapshot)
+SNAP1=$(agent-terminal snapshot --format json)
 HASH1=$(echo "$SNAP1" | jq -r '.content_hash')
 
 # Perform action
-agent-terminal key Tab
+agent-terminal press Tab
 
 # Check if screen changed
-SNAP2=$(agent-terminal snapshot)
+SNAP2=$(agent-terminal snapshot --format json)
 HASH2=$(echo "$SNAP2" | jq -r '.content_hash')
 
 if [ "$HASH1" != "$HASH2" ]; then
@@ -315,9 +315,9 @@ agent-terminal snapshot | jq '.elements'
 # Output shows toggles (checked/unchecked) and buttons with positions
 
 # 2. Navigate and interact with keyboard (reliable approach)
-agent-terminal key Tab          # Move to next element
-agent-terminal key Space        # Toggle checkbox
-agent-terminal key Enter        # Activate button
+agent-terminal press Tab        # Move to next element
+agent-terminal press Space      # Toggle checkbox
+agent-terminal press Enter      # Activate button
 
 # 3. Verify state changed
 agent-terminal snapshot | jq '.elements[] | select(.kind == "toggle")'
@@ -333,18 +333,18 @@ agent-terminal uses keyboard-first navigation, just like a human would:
 
 ```bash
 # 1. Take snapshot to see the screen
-agent-terminal snapshot --format text
+agent-terminal snapshot --format json --render text
 
 # 2. Navigate using keyboard
-agent-terminal key Tab           # Move to next element
-agent-terminal key Enter         # Activate/select
-agent-terminal key Escape        # Cancel/back
-agent-terminal key Up            # Move up in list/menu
-agent-terminal key Space         # Toggle checkbox
+agent-terminal press Tab         # Move to next element
+agent-terminal press Enter       # Activate/select
+agent-terminal press Escape      # Cancel/back
+agent-terminal press ArrowUp     # Move up in list/menu
+agent-terminal press Space       # Toggle checkbox
 
 # 3. Type text when needed
 agent-terminal type "search term"
-agent-terminal key Enter
+agent-terminal press Enter
 
 # 4. Click at coordinates for mouse-enabled TUIs
 agent-terminal click 5 10        # Click at row 5, col 10
@@ -361,28 +361,31 @@ agent-terminal click 5 10        # Click at row 5, col 10
 agent-terminal spawn --name editor vim /tmp/hello.txt
 
 # 2. Wait for vim to load and capture baseline hash
-agent-terminal wait-for -s editor "hello.txt"
-HASH=$(agent-terminal snapshot -s editor | jq '.content_hash')
+agent-terminal wait -s editor "hello.txt"
+HASH=$(agent-terminal snapshot -s editor --format json | jq -r '.content_hash')
 
 # 3. Enter insert mode
-agent-terminal key -s editor i
+agent-terminal press -s editor i
 
 # 4. Type content
 agent-terminal type -s editor "Hello from agent-terminal!"
 
 # 5. Wait for screen to update, then exit (no sleep needed!)
 agent-terminal snapshot -s editor --await-change $HASH --settle 50
-agent-terminal key -s editor "Escape : w q Enter"
+agent-terminal press -s editor "Escape : w q Enter"
 
-# 6. Verify session ended
+# 6. Compare current state to the previous saved snapshot if you need a structured delta
+agent-terminal diff snapshot -s editor
+
+# 7. Verify session ended
 agent-terminal list-sessions
 ```
 
 Alternative using individual keys:
 ```bash
-agent-terminal key -s editor Escape
+agent-terminal press -s editor Escape
 agent-terminal type -s editor ":wq"
-agent-terminal key -s editor Enter
+agent-terminal press -s editor Enter
 ```
 
 ## Example: Dialog checklist interaction
@@ -395,23 +398,23 @@ agent-terminal spawn --name opts dialog --checklist "Select features:" 12 50 4 \
     "autosave" "Auto-save documents" on \
     "telemetry" "Usage analytics" off
 
-# 2. Wait for dialog to render (use await-change, not sleep!)
-agent-terminal snapshot -s opts --settle 200  # Wait for initial render to stabilize
+# 2. Wait for dialog to render
+agent-terminal snapshot -s opts --format json --settle 200
 
 # 3. Get snapshot and examine elements, capture hash
-SNAP=$(agent-terminal snapshot -s opts)
+SNAP=$(agent-terminal snapshot -s opts --format json)
 echo "$SNAP" | jq '.elements[] | select(.kind == "toggle")'
 HASH=$(echo "$SNAP" | jq '.content_hash')
 
 # 4. Navigate to "darkmode" and toggle it
-agent-terminal key -s opts Down      # Move to second option
-agent-terminal key -s opts Space     # Toggle it on
+agent-terminal press -s opts ArrowDown  # Move to second option
+agent-terminal press -s opts Space      # Toggle it on
 
 # 5. Wait for change and verify
 agent-terminal snapshot -s opts --await-change $HASH | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
 
 # 6. Confirm selection
-agent-terminal key -s opts Enter
+agent-terminal press -s opts Enter
 
 # 7. Clean up
 agent-terminal kill -s opts
@@ -431,19 +434,19 @@ agent-terminal snapshot -s form | jq '.elements'
 agent-terminal type -s form "myusername"
 
 # 4. Tab to password field
-agent-terminal key -s form Tab
+agent-terminal press -s form Tab
 agent-terminal type -s form "mypassword"
 
 # 5. Tab to remember me and toggle
-agent-terminal key -s form Tab
-agent-terminal key -s form Space
+agent-terminal press -s form Tab
+agent-terminal press -s form Space
 
 # 6. Tab to Login and activate
-agent-terminal key -s form Tab
-agent-terminal key -s form Enter
+agent-terminal press -s form Tab
+agent-terminal press -s form Enter
 
 # 7. Check result
-agent-terminal snapshot -s form --format text
+agent-terminal snapshot -s form --format json --render text
 ```
 
 ## Example: Monitor with htop
@@ -453,14 +456,14 @@ agent-terminal snapshot -s form --format text
 agent-terminal spawn --name monitor htop
 
 # 2. Wait for display
-agent-terminal wait-for -s monitor "CPU"
+agent-terminal wait -s monitor "CPU"
 
 # 3. Take snapshot to see current state
-agent-terminal snapshot -s monitor --format text
+agent-terminal snapshot -s monitor --format json --render text
 
 # 4. Send commands
-agent-terminal key -s monitor F9    # Kill menu
-agent-terminal key -s monitor q     # Quit
+agent-terminal press -s monitor F9  # Kill menu
+agent-terminal press -s monitor q   # Quit
 
 # 5. Kill session
 agent-terminal kill -s monitor
@@ -475,25 +478,28 @@ AI-powered TUIs stream responses, requiring special handling:
 agent-terminal spawn --name ai opencode
 
 # 2. Wait for the prompt to be ready
-agent-terminal wait-for -s ai "Ask anything" -t 15000
+agent-terminal wait -s ai "Ask anything" -t 15000
 
 # 3. Capture baseline hash
-HASH=$(agent-terminal snapshot -s ai | jq -r '.content_hash')
+HASH=$(agent-terminal snapshot -s ai --format json | jq -r '.content_hash')
 
 # 4. Type prompt and submit
 agent-terminal type -s ai "explain the architecture of this codebase"
-agent-terminal key -s ai Enter
+agent-terminal press -s ai Enter
 
 # 5. Wait for streaming response to complete
 #    - settle=3000: Wait 3s of no changes to ensure streaming is done
 #    - timeout=60000: Allow up to 60s for long responses
-agent-terminal snapshot -s ai --await-change "$HASH" --settle 3000 -t 60000 --format text
+agent-terminal snapshot -s ai --await-change "$HASH" --settle 3000 -t 60000 --format json --render text
 
 # 6. If response is long and scrolled, scroll up to see full output
 agent-terminal scroll -s ai up 20
-agent-terminal snapshot -s ai --format text
+agent-terminal snapshot -s ai --format json --render text
 
-# 7. Clean up
+# 7. Compare the latest response against the prior saved baseline if needed
+agent-terminal diff snapshot -s ai
+
+# 8. Clean up
 agent-terminal kill -s ai
 ```
 
@@ -519,7 +525,7 @@ agent-terminal spawn --name editor vim file.txt
 
 # Target specific session
 agent-terminal snapshot -s monitoring
-agent-terminal key -s editor Ctrl+S
+agent-terminal press -s editor Control+S
 
 # List all
 agent-terminal list-sessions
@@ -571,27 +577,27 @@ Errors include actionable suggestions:
 
 ```bash
 # The pattern: capture hash, act, await change
-HASH=$(agent-terminal snapshot | jq '.content_hash')
-agent-terminal key Enter
+HASH=$(agent-terminal snapshot --format json | jq '.content_hash')
+agent-terminal press Enter
 agent-terminal snapshot --await-change $HASH --settle 50
 
 # This replaces fragile patterns like:
-# agent-terminal key Enter && sleep 1 && agent-terminal snapshot  # BAD: guessing
+# agent-terminal press Enter && sleep 1 && agent-terminal snapshot  # BAD: guessing
 ```
 
 ### Wait then act
 
 ```bash
 agent-terminal spawn my-app
-agent-terminal wait-for "Ready"    # Ensure app is ready
+agent-terminal wait "Ready"        # Ensure app is ready
 agent-terminal snapshot            # Then snapshot
 ```
 
 ### Check state before action
 
 ```bash
-agent-terminal snapshot --format text | grep "Error"  # Check for errors
-agent-terminal key Enter                               # Then proceed
+agent-terminal snapshot --format json --render text | jq -r '.rows[]?.t' | grep "Error"  # Check for errors
+agent-terminal press Enter                                                    # Then proceed
 ```
 
 ### Check for specific element
@@ -607,8 +613,8 @@ agent-terminal snapshot | jq '.elements[] | select(.row == 5 and .col == 10)'
 ### Retry on timeout
 
 ```bash
-agent-terminal wait-for "Ready" -t 5000 || {
-  agent-terminal snapshot --format text   # Check what's on screen
+agent-terminal wait "Ready" -t 5000 || {
+  agent-terminal snapshot --format json --render text   # Check what's on screen
   # Adjust approach based on actual state
 }
 ```

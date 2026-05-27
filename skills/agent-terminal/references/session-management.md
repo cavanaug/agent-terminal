@@ -9,12 +9,12 @@ agent-terminal manages multiple isolated terminal sessions, each running its own
 ```bash
 # CORRECT
 agent-terminal spawn --name myapp vim file.txt
-agent-terminal key -s myapp Enter
-agent-terminal snapshot -s myapp --format text
+agent-terminal press -s myapp Enter
+agent-terminal snapshot -s myapp --format json --render text
 
 # WRONG - flags after positional args get passed to the command, not agent-terminal
 agent-terminal spawn vim file.txt --name myapp   # --name goes to vim, session uses "default"
-agent-terminal key Enter -s myapp                # -s is ignored, targets wrong session
+agent-terminal press Enter -s myapp              # -s is ignored, targets wrong session
 ```
 
 ---
@@ -65,10 +65,10 @@ Use `-s` or `--session` to target a specific session:
 agent-terminal snapshot -s monitoring
 
 # Send key to specific session
-agent-terminal key -s editor Ctrl+S
+agent-terminal press -s editor Control+S
 
 # Send key in specific session
-agent-terminal key -s git Enter
+agent-terminal press -s git Enter
 
 # Kill specific session
 agent-terminal kill -s monitoring
@@ -141,9 +141,9 @@ agent-terminal spawn --name io iotop
 agent-terminal spawn --name net nethogs
 
 # Check each
-agent-terminal snapshot -s cpu --format text
-agent-terminal snapshot -s io --format text
-agent-terminal snapshot -s net --format text
+agent-terminal snapshot -s cpu --format json --render text
+agent-terminal snapshot -s io --format json --render text
+agent-terminal snapshot -s net --format json --render text
 
 # Clean up
 agent-terminal kill -s cpu
@@ -163,14 +163,14 @@ agent-terminal spawn --name editor vim main.py
 agent-terminal spawn --name preview watch -n1 python main.py
 
 # Edit
-agent-terminal key -s editor i
+agent-terminal press -s editor i
 agent-terminal type -s editor "print('hello')"
-agent-terminal key -s editor Escape
+agent-terminal press -s editor Escape
 agent-terminal type -s editor ":w"
-agent-terminal key -s editor Enter
+agent-terminal press -s editor Enter
 
 # Check preview
-agent-terminal snapshot -s preview --format text
+agent-terminal snapshot -s preview --format json --render text
 ```
 
 ### Pipeline Workflow
@@ -183,15 +183,15 @@ agent-terminal spawn --name worker bash
 
 # Run commands
 agent-terminal type -s worker "curl -s https://api.example.com > data.json"
-agent-terminal key -s worker Enter
-agent-terminal wait-for -s worker "$"  # Wait for prompt
+agent-terminal press -s worker Enter
+agent-terminal wait -s worker "$"  # Wait for prompt
 
 agent-terminal type -s worker "jq '.items[]' data.json"
-agent-terminal key -s worker Enter
-agent-terminal wait-for -s worker "$"
+agent-terminal press -s worker Enter
+agent-terminal wait -s worker "$"
 
 # Get output
-agent-terminal snapshot -s worker --format text
+agent-terminal snapshot -s worker --format json --render text
 ```
 
 ## Session Isolation

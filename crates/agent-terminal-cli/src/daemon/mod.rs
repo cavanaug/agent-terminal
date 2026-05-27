@@ -1,8 +1,10 @@
 //! Daemon process for managing PTY sessions.
 
 pub mod client;
+pub mod history;
 pub mod paths;
 pub mod pty;
 pub mod server;
 pub mod session;
 pub mod terminal;
+pub mod workspace;

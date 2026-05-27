@@ -216,7 +216,7 @@ agent-terminal snapshot | jq '[.elements[] | select(.kind == "toggle")][0]'
 
 1. Check if the app uses standard patterns:
    ```bash
-   agent-terminal snapshot --format text  # View raw screen
+   agent-terminal snapshot --format json --render text  # View raw screen text rows
    ```
 
 2. Look for inverse video (may show elements on button/input):

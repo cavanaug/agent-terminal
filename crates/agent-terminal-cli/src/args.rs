@@ -25,8 +25,12 @@ Examples:
   agent-terminal spawn vim file.txt            # Command with arguments
   agent-terminal spawn --name editor vim       # Named session for easy reference
   agent-terminal spawn --cwd /tmp bash         # Start bash in /tmp directory
-  agent-terminal spawn bash -c 'echo hello'    # Shell command with args")]
+    agent-terminal spawn bash -c 'echo hello'    # Shell command with args")]
     Spawn(SpawnArgs),
+
+    /// Compare structured terminal state snapshots
+    #[command(after_help = "Examples:\n  agent-terminal diff snapshot\n  agent-terminal diff snapshot -s editor\n  agent-terminal diff snapshot --baseline /tmp/base.json")]
+    Diff(DiffArgs),
 
     /// Kill a session and its child process
     Kill(KillArgs),
@@ -169,7 +173,45 @@ Examples:
 }
 
 #[derive(Debug, clap::Args)]
+pub struct DiffArgs {
+    #[command(subcommand)]
+    pub command: DiffCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiffCommands {
+    #[command(after_help = "\
+Examples:
+  agent-terminal diff snapshot
+  agent-terminal diff snapshot -s editor
+  agent-terminal diff snapshot --baseline /tmp/base.json
+  agent-terminal diff snapshot --before /tmp/before.json --after /tmp/after.json")]
+    Snapshot(DiffSnapshotArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DiffSnapshotArgs {
+    #[arg(short, long, help = SESSION_HELP, conflicts_with_all = ["before", "after"])]
+    pub session: Option<String>,
+
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["before", "after"])]
+    pub workspace: Option<String>,
+
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["before", "after"])]
+    pub baseline: Option<String>,
+
+    #[arg(long, value_name = "FILE", requires = "after", conflicts_with = "baseline")]
+    pub before: Option<String>,
+
+    #[arg(long, value_name = "FILE", requires = "before", conflicts_with = "baseline")]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct SpawnArgs {
+    #[arg(long, value_name = "DIR")]
+    pub workspace: Option<String>,
+
     /// Command and arguments to run (e.g., vim, htop, bash)
     #[arg(
         required = true,
@@ -272,6 +314,9 @@ pub struct KillArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct SnapshotArgs {
+    #[arg(long, value_name = "DIR")]
+    pub workspace: Option<String>,
+
     /// Output format: 'ansi' for terminal display, 'json' for LLM/agent consumption
     #[arg(short, long, value_enum, default_value_t = SnapshotFormat::Ansi)]
     pub format: SnapshotFormat,
@@ -436,7 +481,7 @@ For advanced terminal-state synchronization, prefer agent-terminal snapshot --aw
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, EXAMPLES_TEXT};
+    use super::{Cli, Commands, DiffArgs, DiffCommands, DiffSnapshotArgs, EXAMPLES_TEXT};
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -508,6 +553,159 @@ mod tests {
                 assert_eq!(args.render, "text,color");
             }
             _ => panic!("Expected snapshot command"),
+        }
+    }
+
+    #[test]
+    fn diff_snapshot_parses_default_mode() {
+        let cli = Cli::try_parse_from(["agent-terminal", "diff", "snapshot"])
+            .expect("diff snapshot should parse");
+
+        match cli.command {
+            Commands::Diff(DiffArgs {
+                command:
+                    DiffCommands::Snapshot(DiffSnapshotArgs {
+                        session,
+                        workspace,
+                        baseline,
+                        before,
+                        after,
+                    }),
+            }) => {
+                assert_eq!(session, None);
+                assert_eq!(workspace, None);
+                assert_eq!(baseline, None);
+                assert_eq!(before, None);
+                assert_eq!(after, None);
+            }
+            _ => panic!("Expected diff snapshot command"),
+        }
+    }
+
+    #[test]
+    fn diff_snapshot_parses_workspace_and_baseline_flags() {
+        let cli = Cli::try_parse_from([
+            "agent-terminal",
+            "diff",
+            "snapshot",
+            "-s",
+            "editor",
+            "--workspace",
+            "/tmp/review",
+            "--baseline",
+            "/tmp/review/base.json",
+        ])
+        .expect("diff snapshot flags should parse");
+
+        match cli.command {
+            Commands::Diff(DiffArgs {
+                command:
+                    DiffCommands::Snapshot(DiffSnapshotArgs {
+                        session,
+                        workspace,
+                        baseline,
+                        before,
+                        after,
+                    }),
+            }) => {
+                assert_eq!(session.as_deref(), Some("editor"));
+                assert_eq!(workspace.as_deref(), Some("/tmp/review"));
+                assert_eq!(baseline.as_deref(), Some("/tmp/review/base.json"));
+                assert_eq!(before, None);
+                assert_eq!(after, None);
+            }
+            _ => panic!("Expected diff snapshot command"),
+        }
+    }
+
+    #[test]
+    fn diff_snapshot_rejects_before_without_after() {
+        let err = Cli::try_parse_from([
+            "agent-terminal",
+            "diff",
+            "snapshot",
+            "--before",
+            "/tmp/before.json",
+        ])
+        .expect_err("diff snapshot should reject --before without --after");
+
+        let err = err.to_string();
+        assert!(err.contains("--after"), "unexpected clap error: {err}");
+    }
+
+    #[test]
+    fn diff_snapshot_rejects_baseline_with_explicit_pair() {
+        let err = Cli::try_parse_from([
+            "agent-terminal",
+            "diff",
+            "snapshot",
+            "--baseline",
+            "/tmp/base.json",
+            "--before",
+            "/tmp/before.json",
+            "--after",
+            "/tmp/after.json",
+        ])
+        .expect_err("diff snapshot should reject mixing --baseline with --before/--after");
+
+        let err = err.to_string();
+        assert!(err.contains("--baseline"), "unexpected clap error: {err}");
+    }
+
+    #[test]
+    fn diff_snapshot_rejects_explicit_pair_with_session() {
+        let err = Cli::try_parse_from([
+            "agent-terminal",
+            "diff",
+            "snapshot",
+            "--before",
+            "/tmp/before.json",
+            "--after",
+            "/tmp/after.json",
+            "--session",
+            "editor",
+        ])
+        .expect_err("diff snapshot should reject explicit file pair with --session");
+
+        let err = err.to_string();
+        assert!(err.contains("--session"), "unexpected clap error: {err}");
+    }
+
+    #[test]
+    fn diff_snapshot_rejects_explicit_pair_with_workspace() {
+        let err = Cli::try_parse_from([
+            "agent-terminal",
+            "diff",
+            "snapshot",
+            "--before",
+            "/tmp/before.json",
+            "--after",
+            "/tmp/after.json",
+            "--workspace",
+            "/tmp/workspace",
+        ])
+        .expect_err("diff snapshot should reject explicit file pair with --workspace");
+
+        let err = err.to_string();
+        assert!(err.contains("--workspace"), "unexpected clap error: {err}");
+    }
+
+    #[test]
+    fn spawn_parses_workspace_override() {
+        let cli = Cli::try_parse_from([
+            "agent-terminal",
+            "spawn",
+            "--workspace",
+            "/tmp/workspace",
+            "bash",
+        ])
+        .expect("spawn workspace flag should parse");
+
+        match cli.command {
+            Commands::Spawn(args) => {
+                assert_eq!(args.workspace.as_deref(), Some("/tmp/workspace"));
+            }
+            _ => panic!("Expected spawn command"),
         }
     }
 

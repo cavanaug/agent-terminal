@@ -21,6 +21,7 @@ use agent_terminal_core::snapshot::{compute_content_hash, RowEntry};
 
 use crate::daemon::pty::{AsyncPtyHandle, PtySession, TermSize};
 use crate::daemon::terminal::TerminalEmulator;
+use crate::daemon::workspace::ResolvedWorkspace;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SnapshotOptions {
@@ -98,11 +99,19 @@ pub struct Session {
     pub size: TermSize,
     /// TERM value advertised to the child process (e.g. "xterm-256color").
     pub term: String,
+    /// Bound workspace for snapshot history and future diff resolution.
+    pub workspace: ResolvedWorkspace,
     /// Async handle for PTY I/O.
     pub pty: AsyncPtyHandle,
     /// Terminal emulator tracking screen state.
     /// Wrapped in Mutex for interior mutability (fed by PTY reader task).
     pub terminal: Arc<Mutex<TerminalEmulator>>,
+}
+
+pub struct SessionMetadata {
+    pub id: SessionId,
+    pub name: Option<String>,
+    pub workspace: ResolvedWorkspace,
 }
 
 impl Session {
@@ -238,6 +247,7 @@ impl SessionManager {
         name: Option<String>,
         size: Option<TermSize>,
         cwd: Option<String>,
+        workspace: ResolvedWorkspace,
         term: String,
         colorterm: Option<String>,
     ) -> Result<SessionId, ApiError> {
@@ -284,6 +294,7 @@ impl SessionManager {
             created_at: Utc::now(),
             size,
             term,
+            workspace,
             pty,
             terminal,
         };
@@ -319,6 +330,19 @@ impl SessionManager {
             Some(session) => Ok(f(session)),
             None => Err(ApiError::session_not_found(&id.0)),
         }
+    }
+
+    pub async fn session_metadata(&self, id: &SessionId) -> Result<SessionMetadata, ApiError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions
+            .get(id)
+            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
+
+        Ok(SessionMetadata {
+            id: session.id.clone(),
+            name: session.name.clone(),
+            workspace: session.workspace.clone(),
+        })
     }
 
     /// Kill a session by ID.
@@ -618,6 +642,14 @@ impl SessionManager {
 mod tests {
     use super::*;
 
+    fn test_workspace() -> ResolvedWorkspace {
+        let dir = tempfile::tempdir().expect("tempdir").keep();
+        ResolvedWorkspace {
+            root: dir.clone(),
+            anchor: dir,
+        }
+    }
+
     #[tokio::test]
     async fn test_create_and_get_session() {
         let manager = SessionManager::new();
@@ -629,6 +661,7 @@ mod tests {
                 Some("test-session".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -657,6 +690,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -689,6 +723,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -701,6 +736,7 @@ mod tests {
                 Some("named".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -725,6 +761,7 @@ mod tests {
                 Some("findme".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -768,6 +805,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -789,6 +827,7 @@ mod tests {
                 Some("my-session".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -810,6 +849,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -847,6 +887,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -872,6 +913,7 @@ mod tests {
                 Some("unique-name".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -885,6 +927,7 @@ mod tests {
                 Some("unique-name".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -909,6 +952,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -921,6 +965,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -946,6 +991,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -985,6 +1031,7 @@ mod tests {
                 None,
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )
@@ -1022,6 +1069,7 @@ mod tests {
                 Some("styled-output".to_string()),
                 None,
                 None,
+                test_workspace(),
                 "xterm-256color".into(),
                 None,
             )

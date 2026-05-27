@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::diff::{NoBaselineResult, SnapshotDiffResult};
 use crate::error::ApiError;
 use crate::format::RenderFeatures;
 use crate::snapshot::ScreenState;
@@ -38,6 +39,9 @@ pub enum Command {
         session_name: Option<String>,
         /// Working directory for the spawned process.
         cwd: Option<String>,
+        /// Optional explicit workspace root for the session.
+        #[serde(default)]
+        workspace: Option<String>,
         /// TERM environment variable value (e.g. "xterm-256color").
         #[serde(default = "default_term")]
         term: String,
@@ -59,6 +63,8 @@ pub enum Command {
     /// stabilizes for a specified duration.
     Snapshot {
         session: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
         format: Option<SnapshotFormat>,
         /// If set, block until content_hash differs from this value.
         #[serde(default)]
@@ -77,6 +83,18 @@ pub enum Command {
         /// Default: all features enabled.
         #[serde(default = "default_render_features")]
         render_features: RenderFeatures,
+    },
+    /// Compare saved or explicit snapshots.
+    DiffSnapshot {
+        session: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        baseline: Option<String>,
+        #[serde(default)]
+        before: Option<String>,
+        #[serde(default)]
+        after: Option<String>,
     },
     /// Type text at cursor.
     Type {
@@ -190,6 +208,10 @@ pub enum ResponseData {
         format: SnapshotFormat,
         content: String,
     },
+    /// Snapshot diff result.
+    SnapshotDiff(SnapshotDiffResult),
+    /// No baseline diff result.
+    NoBaseline(NoBaselineResult),
     /// Session created response.
     SessionCreated { session_id: String, message: String },
     /// List of active sessions.
@@ -218,11 +240,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diff_snapshot_command_serde_roundtrip() {
+        let cmd = Command::DiffSnapshot {
+            session: Some("editor".to_string()),
+            workspace: Some("/tmp/workspace".to_string()),
+            baseline: Some("/tmp/base.json".to_string()),
+            before: None,
+            after: None,
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        let cmd2: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(cmd, cmd2);
+    }
+
+    #[test]
+    fn spawn_command_serde_roundtrip_includes_workspace() {
+        let cmd = Command::Spawn {
+            command: vec!["bash".to_string(), "-lc".to_string(), "pwd".to_string()],
+            session_name: Some("editor".to_string()),
+            cwd: Some("/tmp/project".to_string()),
+            workspace: Some("/tmp/workspace".to_string()),
+            term: "xterm-256color".to_string(),
+            colorterm: Some("truecolor".to_string()),
+            cols: Some(120),
+            rows: Some(40),
+        };
+
+        let json = serde_json::to_string(&cmd).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value.get("workspace"), Some(&serde_json::json!("/tmp/workspace")));
+
+        let cmd2: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(cmd, cmd2);
+    }
+
+    #[test]
+    fn snapshot_command_defaults_workspace_to_none_when_missing() {
+        let command: Command = serde_json::from_str(
+            r#"{
+                "action": "snapshot",
+                "session": "default",
+                "format": "json",
+                "await_change": null,
+                "settle_ms": 0,
+                "timeout_ms": 30000
+            }"#,
+        )
+        .expect("snapshot command should deserialize");
+
+        match command {
+            Command::Snapshot { workspace, .. } => {
+                assert_eq!(workspace, None);
+            }
+            other => panic!("expected snapshot command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_diff_response_serde_roundtrip() {
+        let data = ResponseData::SnapshotDiff(crate::diff::SnapshotDiffResult {
+            changed: true,
+            content_hash_changed: true,
+            before_snapshot: crate::diff::SnapshotRef {
+                path: "/tmp/before.json".to_string(),
+                session_id: Some("session-1".to_string()),
+                session_name: Some("editor".to_string()),
+                content_hash: Some(1),
+                captured_at: "2026-05-25T00:00:00Z".to_string(),
+            },
+            after_snapshot: crate::diff::SnapshotRef {
+                path: "/tmp/after.json".to_string(),
+                session_id: Some("session-1".to_string()),
+                session_name: Some("editor".to_string()),
+                content_hash: Some(2),
+                captured_at: "2026-05-25T00:01:00Z".to_string(),
+            },
+            summary: crate::diff::DiffSummary {
+                rows_added: 1,
+                rows_removed: 0,
+                rows_changed: 1,
+                elements_added: 0,
+                elements_removed: 0,
+                elements_changed: 0,
+            },
+            row_changes: vec![crate::diff::RowChange {
+                row: 4,
+                before: Some("old".to_string()),
+                after: Some("new".to_string()),
+            }],
+            element_changes: vec![],
+        });
+
+        let json = serde_json::to_string(&data).unwrap();
+        let decoded: ResponseData = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn no_baseline_response_serde_roundtrip() {
+        let data = ResponseData::NoBaseline(crate::diff::NoBaselineResult {
+            reason: "no saved baseline snapshot available".to_string(),
+            saved_snapshot: crate::diff::SnapshotRef {
+                path: "/tmp/current.json".to_string(),
+                session_id: Some("session-1".to_string()),
+                session_name: Some("editor".to_string()),
+                content_hash: Some(2),
+                captured_at: "2026-05-25T00:01:00Z".to_string(),
+            },
+        });
+
+        let json = serde_json::to_string(&data).unwrap();
+        let decoded: ResponseData = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
     fn snapshot_defaults_render_features_to_full_when_field_missing() {
         let command: Command = serde_json::from_str(
             r#"{
                 "action": "snapshot",
                 "session": "default",
+                "workspace": null,
                 "format": "json",
                 "await_change": null,
                 "settle_ms": 0,
@@ -256,6 +394,7 @@ mod tests {
     fn render_features_serde_roundtrip_in_command() {
         let cmd = Command::Snapshot {
             session: None,
+            workspace: None,
             format: Some(SnapshotFormat::Json),
             await_change: None,
             settle_ms: 0,

@@ -108,6 +108,10 @@ pub fn get_pid_path(session: Option<&str>) -> PathBuf {
     get_socket_dir().join(format!("{}.pid", safe_sess))
 }
 
+pub fn history_root(workspace_root: &std::path::Path) -> PathBuf {
+    workspace_root.join(".agent-terminal").join("snapshots")
+}
+
 /// Ensure socket directory exists with secure permissions (0700 on Unix).
 pub fn ensure_socket_dir() -> std::io::Result<()> {
     let dir = get_socket_dir();

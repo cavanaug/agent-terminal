@@ -124,6 +124,9 @@ agent-terminal press -s shell Enter
 agent-terminal snapshot -s shell --await-change "$HASH" --settle 100
 agent-terminal snapshot -s shell --format json --render text
 
+# Compare the current state against the previous saved snapshot
+agent-terminal diff snapshot -s shell
+
 # Clean up
 agent-terminal kill -s shell
 agent-terminal stop
@@ -132,6 +135,10 @@ agent-terminal stop
 Compatibility spellings remain available for existing scripts: `agent-terminal key ...`, `Ctrl+...`, `Alt+...`, short arrows like `Up`, and `agent-terminal wait-for ...`. New docs and examples use `press` with `Control+...`, `Meta+...`, `Option+...`, and `Arrow...`, plus `wait` for simple text/regex polling, first.
 
 Use `agent-terminal snapshot --await-change <content_hash> --settle <ms>` when you need to wait for the screen to both change and stabilize.
+
+Each `snapshot` command also auto-saves structured history under the resolved workspace at `.agent-terminal/snapshots/<session>/...`. `diff snapshot` uses that workspace-local history by default, and returns a structured `No prior saved snapshot exists...` result the first time a session has no earlier baseline.
+
+`snapshot` remains the structured terminal-state command. `screenshot` is reserved for a future visual capture feature.
 
 Broader command grammar cleanup is intentionally deferred to [M009-HANDOFF.md](./M009-HANDOFF.md) so M008 can standardize the preferred shell lifecycle without changing runtime or protocol semantics.
 
@@ -178,7 +185,21 @@ HASH=$(agent-terminal snapshot --format json | jq -r '.content_hash')
 agent-terminal press Enter
 agent-terminal snapshot --await-change $HASH
 agent-terminal snapshot --await-change $HASH --settle 100
+
+# Auto-saved snapshot history lives under the resolved workspace
+# <workspace>/.agent-terminal/snapshots/<session>/...
+
+# Compare current state against the previous saved snapshot
+agent-terminal diff snapshot -s editor
+
+# Compare current state against an explicit saved baseline file
+agent-terminal diff snapshot -s editor --baseline /tmp/base.json
+
+# Compare two saved snapshots without a live session
+agent-terminal diff snapshot --before /tmp/before.json --after /tmp/after.json
 ```
+
+The default workspace is resolved once when you `spawn`: `--cwd` or the caller's current directory becomes the anchor, then agent-terminal promotes that anchor to the nearest git/worktree root when one exists. Later `snapshot` and `diff snapshot` calls reuse that bound workspace unless you pass `--workspace` explicitly.
 
 ### Input and interaction
 
@@ -296,6 +317,40 @@ agent-terminal snapshot --render text               # ANSI plain text (no SGR co
 agent-terminal snapshot | less -R                   # Pipe into a pager
 ```
 
+## Snapshot History And Diff
+
+Every `snapshot` capture is still returned immediately on stdout, but it is also auto-saved into workspace-local history:
+
+```text
+<workspace>/.agent-terminal/snapshots/<session>/
+```
+
+Default behavior:
+
+- `snapshot` captures current terminal state, prints it, and saves it.
+- `diff snapshot` captures current state, compares it to the latest previously saved snapshot for the same session in the same workspace, and returns structured JSON.
+- If no prior saved baseline exists yet, `diff snapshot` returns a structured `No prior saved snapshot exists for this session in the resolved workspace` result instead of failing hard.
+
+Examples:
+
+```bash
+# Save a baseline in workspace-local history
+agent-terminal snapshot -s shell --format json --render text
+
+# Compare current state against the previous saved snapshot
+agent-terminal diff snapshot -s shell
+
+# Override the workspace for a single operation
+agent-terminal snapshot -s shell --workspace /tmp/review --format json
+agent-terminal diff snapshot -s shell --workspace /tmp/review
+
+# Compare against an explicit saved baseline file
+agent-terminal diff snapshot -s shell --baseline /tmp/review/base.json
+
+# Compare two saved snapshot files without a live session
+agent-terminal diff snapshot --before /tmp/review/before.json --after /tmp/review/after.json
+```
+
 ## Runtime and Daemon
 
 agent-terminal uses a daemon architecture similar to agent-browser:
@@ -355,6 +410,9 @@ agent-terminal press -s shell Enter
 agent-terminal snapshot -s shell --await-change "$HASH" --settle 100
 agent-terminal snapshot -s shell --format json --render text
 
+# Compare against the prior saved snapshot for the same session/workspace
+agent-terminal diff snapshot -s shell
+
 # Clean up the session and daemon explicitly
 agent-terminal kill -s shell
 agent-terminal stop
@@ -384,7 +442,10 @@ Preferred shell lifecycle:
 4. `agent-terminal type -s shell "printf 'hello from agent-terminal\n'"` then `agent-terminal press -s shell Enter` - Trigger one command.
 5. `agent-terminal snapshot -s shell --await-change "$HASH" --settle 100` - Wait for the screen to change and stabilize.
 6. `agent-terminal snapshot -s shell --format json --render text` - Read the updated terminal state (minimal tokens).
-7. `agent-terminal kill -s shell` then `agent-terminal stop` - Clean up explicitly when done.
+7. `agent-terminal diff snapshot -s shell` - Compare the current state against the prior saved snapshot for the same workspace-bound session.
+8. `agent-terminal kill -s shell` then `agent-terminal stop` - Clean up explicitly when done.
+
+Snapshot history is stored under `<workspace>/.agent-terminal/snapshots/<session>/...`, and `snapshot` remains the structured-state command. `screenshot` is reserved for future visual capture.
 
 Compatibility spellings remain available for existing scripts: `agent-terminal key ...`, `Ctrl+...`, `Alt+...`, short arrows like `Up`, and `agent-terminal wait-for ...`.
 Deferred broader grammar work lives in [M009-HANDOFF.md](./M009-HANDOFF.md).

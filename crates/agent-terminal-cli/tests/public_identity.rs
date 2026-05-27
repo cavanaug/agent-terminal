@@ -67,3 +67,18 @@ fn bash_and_zsh_completions_do_not_leak_legacy_identity() {
         assert_agent_terminal_surface(shell, &stdout);
     }
 }
+
+#[test]
+fn diff_help_and_examples_use_agent_terminal_identity() {
+    for (surface, args) in [
+        ("diff help", &["diff", "--help"] as &[&str]),
+        ("diff snapshot help", &["diff", "snapshot", "--help"]),
+    ] {
+        let stdout = run(args);
+        assert_agent_terminal_surface(surface, &stdout);
+        assert!(
+            stdout.contains("diff snapshot"),
+            "{surface} should teach diff snapshot\n{stdout}"
+        );
+    }
+}

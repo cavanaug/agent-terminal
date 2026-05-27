@@ -25,6 +25,7 @@
 //! Elements include row/col coordinates for use with the click command.
 //! The `content_hash` field enables efficient change detection.
 
+pub mod diff;
 pub mod elements;
 pub mod error;
 pub mod format;
