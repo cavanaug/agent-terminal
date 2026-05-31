@@ -13,9 +13,7 @@ use agent_terminal_core::elements::classify::{detect, ClassifyContext};
 use agent_terminal_core::elements::segment::Cluster;
 use agent_terminal_core::elements::Element;
 use agent_terminal_core::error::ApiError;
-use agent_terminal_core::format::{
-    build_rows, segment_grid, RenderFeatures,
-};
+use agent_terminal_core::format::{build_rows, segment_grid, RenderFeatures};
 use agent_terminal_core::protocol::SessionInfo;
 use agent_terminal_core::snapshot::{compute_content_hash, RowEntry};
 
@@ -108,6 +106,7 @@ pub struct Session {
     pub terminal: Arc<Mutex<TerminalEmulator>>,
 }
 
+#[derive(Debug, Clone)]
 pub struct SessionMetadata {
     pub id: SessionId,
     pub name: Option<String>,

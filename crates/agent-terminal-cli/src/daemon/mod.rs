@@ -6,5 +6,6 @@ pub mod paths;
 pub mod pty;
 pub mod server;
 pub mod session;
+pub mod snapshot;
 pub mod terminal;
 pub mod workspace;

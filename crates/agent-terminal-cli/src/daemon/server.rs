@@ -4,12 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_terminal_core::diff::{compute_snapshot_diff, NoBaselineResult, SnapshotRef};
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::{render_ansi_lines, RenderFeatures};
 use agent_terminal_core::input::encode_mouse_click_combined;
 use agent_terminal_core::protocol::{Command, Request, Response, ResponseData, SnapshotFormat};
-use agent_terminal_core::snapshot::{CursorState, ScreenState, TerminalSize};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -17,11 +15,13 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use chrono::Utc;
-use crate::daemon::history::{LoadedSnapshot, SavedSnapshotRecord, SnapshotHistory};
 use crate::daemon::paths;
 use crate::daemon::pty::TermSize;
-use crate::daemon::session::{SessionId, SessionManager, SnapshotOptions};
+use crate::daemon::session::{SessionId, SessionManager};
+use crate::daemon::snapshot::{
+    CaptureSnapshotRequest, LiveSnapshotDiffRequest, SavedSnapshotDiffRequest, SnapshotDiffOutcome,
+    SnapshotService,
+};
 use crate::daemon::workspace::{detect_git_root, resolve_workspace};
 
 /// Maximum number of concurrent client connections to prevent resource exhaustion.
@@ -669,11 +669,11 @@ async fn handle_spawn(
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let resolved_workspace = match resolve_workspace(workspace.map(PathBuf::from), anchor, detect_git_root)
-    {
-        Ok(workspace) => workspace,
-        Err(error) => return Response::error(request_id, error),
-    };
+    let resolved_workspace =
+        match resolve_workspace(workspace.map(PathBuf::from), anchor, detect_git_root) {
+            Ok(workspace) => workspace,
+            Err(error) => return Response::error(request_id, error),
+        };
 
     match sessions
         .create_session(
@@ -732,9 +732,6 @@ fn build_spawn_term_size(cols: Option<u16>, rows: Option<u16>) -> Option<TermSiz
     }
 }
 
-/// Poll interval for await_change/settle operations.
-const SNAPSHOT_POLL_INTERVAL_MS: u64 = 50;
-
 struct SnapshotRequest {
     session: Option<String>,
     workspace: Option<String>,
@@ -756,8 +753,6 @@ async fn handle_snapshot(
     sessions: &SessionManager,
     request: SnapshotRequest,
 ) -> Response {
-    use std::time::{Duration, Instant};
-
     let SnapshotRequest {
         session,
         workspace,
@@ -768,188 +763,28 @@ async fn handle_snapshot(
         render_features,
     } = request;
 
-    // Resolve session first
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
     let format = format.unwrap_or(SnapshotFormat::Ansi);
-    let with_elements = matches!(format, SnapshotFormat::Json);
-    let needs_hash = true;
-    let final_snapshot_options = SnapshotOptions {
-        with_elements,
-        with_content_hash: needs_hash,
-        with_rows: matches!(format, SnapshotFormat::Json),
-        with_clusters: matches!(format, SnapshotFormat::Ansi) && (render_features.style || render_features.color),
-    };
-    let poll_snapshot_options = SnapshotOptions {
-        with_content_hash: true,
-        ..SnapshotOptions::default()
-    };
-    let timeout = Duration::from_millis(timeout_ms);
-    // Settle must be at least one poll interval to be meaningful
-    let settle = Duration::from_millis(if settle_ms > 0 {
-        settle_ms.max(SNAPSHOT_POLL_INTERVAL_MS)
-    } else {
-        0
-    });
-    let poll_interval = Duration::from_millis(SNAPSHOT_POLL_INTERVAL_MS);
-    let start = Instant::now();
-
-    // Phase 1: If await_change is set, wait until content_hash differs
-    if let Some(baseline_hash) = await_change {
-        loop {
-            if start.elapsed() >= timeout {
-                return Response::error(
-                    request_id,
-                    ApiError::command_failed_with_suggestion(
-                        format!(
-                            "Timeout after {}ms waiting for screen to change from hash {}",
-                            timeout_ms,
-                            baseline_hash
-                        ),
-                        "Screen content did not change. The application may be idle or waiting for input.",
-                    ),
-                );
-            }
-
-            let snapshot = match sessions
-                .get_snapshot_data_with_options(&session_id, poll_snapshot_options, RenderFeatures::text_only())
-                .await
-            {
-                Ok(data) => data,
-                Err(e) => return Response::error(request_id, e),
-            };
-
-            if snapshot.content_hash != Some(baseline_hash) {
-                debug!(
-                    "Screen changed from hash {} to {:?} after {}ms",
-                    baseline_hash,
-                    snapshot.content_hash,
-                    start.elapsed().as_millis()
-                );
-                break;
-            }
-
-            tokio::time::sleep(poll_interval).await;
-        }
-    }
-
-    // Phase 2: If settle_ms > 0, wait for screen stability
-    if settle_ms > 0 {
-        // Get fresh snapshot - don't rely on potentially stale hash from Phase 1
-        let snapshot = match sessions
-            .get_snapshot_data_with_options(&session_id, poll_snapshot_options, RenderFeatures::text_only())
-            .await
-        {
-            Ok(data) => data,
-            Err(e) => return Response::error(request_id, e),
-        };
-        let mut last_hash = snapshot.content_hash;
-        let mut stable_since = Instant::now();
-
-        loop {
-            if start.elapsed() >= timeout {
-                return Response::error(
-                    request_id,
-                    ApiError::command_failed_with_suggestion(
-                        format!(
-                            "Timeout after {}ms waiting for screen to stabilize for {}ms (last hash: {:?})",
-                            timeout_ms,
-                            settle_ms,
-                            last_hash
-                        ),
-                        "Screen kept changing. Try increasing --timeout or --settle.",
-                    ),
-                );
-            }
-
-            let snapshot = match sessions
-                .get_snapshot_data_with_options(&session_id, poll_snapshot_options, RenderFeatures::text_only())
-                .await
-            {
-                Ok(data) => data,
-                Err(e) => return Response::error(request_id, e),
-            };
-
-            if snapshot.content_hash != last_hash {
-                last_hash = snapshot.content_hash;
-                stable_since = Instant::now();
-            } else if stable_since.elapsed() >= settle {
-                debug!(
-                    "Screen stabilized for {}ms after {}ms total",
-                    settle_ms,
-                    start.elapsed().as_millis()
-                );
-                break;
-            }
-
-            tokio::time::sleep(poll_interval).await;
-        }
-    }
-
-    // Phase 3: Take final snapshot with requested format
-    let snapshot = match sessions
-        .get_snapshot_data_with_options(&session_id, final_snapshot_options, render_features)
+    let service = SnapshotService::new(sessions);
+    let captured = match service
+        .capture(CaptureSnapshotRequest {
+            session,
+            workspace: workspace.map(PathBuf::from),
+            format,
+            render_features,
+            await_change,
+            settle_ms,
+            timeout_ms,
+        })
         .await
     {
-        Ok(data) => data,
+        Ok(captured) => captured,
         Err(e) => return Response::error(request_id, e),
     };
-    let (cursor_row, cursor_col) = snapshot.cursor_pos;
-    let snapshot_id = sessions.next_snapshot_id();
-    let screen_state = ScreenState {
-        snapshot_id,
-        size: TerminalSize {
-            cols: snapshot.size.cols,
-            rows: snapshot.size.rows,
-        },
-        term: snapshot.term.clone(),
-        cursor: CursorState {
-            row: cursor_row,
-            col: cursor_col,
-            visible: snapshot.cursor_visible,
-        },
-        rows: snapshot.rows.clone(),
-        elements: snapshot.elements.clone(),
-        content_hash: snapshot.content_hash,
-        text: None,
-        style_map: None,
-        color_map: None,
-    };
-
-    let metadata = match sessions.session_metadata(&session_id).await {
-        Ok(metadata) => metadata,
-        Err(e) => return Response::error(request_id, e),
-    };
-    let effective_workspace = if let Some(dir) = workspace.as_ref() {
-        match resolve_workspace(
-            Some(PathBuf::from(dir)),
-            metadata.workspace.anchor.clone(),
-            detect_git_root,
-        ) {
-            Ok(workspace) => workspace,
-            Err(error) => return Response::error(request_id, error),
-        }
-    } else {
-        metadata.workspace.clone()
-    };
-    let history = SnapshotHistory::new(paths::history_root(&effective_workspace.root), 100);
-    if let Err(error) = history.save(SavedSnapshotRecord {
-        session_id: metadata.id.to_string(),
-        session_name: metadata.name.clone(),
-        workspace_root: effective_workspace.root.display().to_string(),
-        anchor_cwd: effective_workspace.anchor.display().to_string(),
-        captured_at: Utc::now(),
-        content_hash: screen_state.content_hash,
-        snapshot: screen_state.clone(),
-    }) {
-        return Response::error(request_id, error);
-    }
 
     match format {
         SnapshotFormat::Ansi => {
+            let snapshot = &captured.render_data;
+            let (cursor_row, cursor_col) = snapshot.cursor_pos;
             let output = if let Some(ref clusters) = snapshot.clusters {
                 render_ansi_lines(
                     clusters,
@@ -977,7 +812,7 @@ async fn handle_snapshot(
             )
         }
         SnapshotFormat::Json => {
-            Response::success(request_id, ResponseData::ScreenState(screen_state))
+            Response::success(request_id, ResponseData::ScreenState(captured.screen_state))
         }
     }
 }
@@ -1009,149 +844,33 @@ async fn handle_diff_snapshot(
             ),
         );
     }
-    if let (Some(before_path), Some(after_path)) = (before.as_ref(), after.as_ref()) {
-        return diff_two_saved_files(request_id, before_path, after_path);
+
+    let service = SnapshotService::new(sessions);
+    if let (Some(before), Some(after)) = (before, after) {
+        return match service.diff_saved_files(SavedSnapshotDiffRequest {
+            before: PathBuf::from(before),
+            after: PathBuf::from(after),
+        }) {
+            Ok(diff) => Response::success(request_id, ResponseData::SnapshotDiff(diff)),
+            Err(error) => Response::error(request_id, error),
+        };
     }
 
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    let metadata = match sessions.session_metadata(&session_id).await {
-        Ok(metadata) => metadata,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    let effective_workspace = if let Some(dir) = workspace.as_ref() {
-        match resolve_workspace(
-            Some(PathBuf::from(dir)),
-            metadata.workspace.anchor.clone(),
-            detect_git_root,
-        ) {
-            Ok(ws) => ws,
-            Err(error) => return Response::error(request_id, error),
-        }
-    } else {
-        metadata.workspace.clone()
-    };
-
-    let snapshot = match sessions
-        .get_snapshot_data_with_options(
-            &session_id,
-            SnapshotOptions {
-                with_elements: true,
-                with_content_hash: true,
-                with_rows: true,
-                with_clusters: false,
-            },
-            RenderFeatures::full(),
-        )
+    match service
+        .diff_live(LiveSnapshotDiffRequest {
+            session,
+            workspace: workspace.map(PathBuf::from),
+            baseline: baseline.map(PathBuf::from),
+        })
         .await
     {
-        Ok(data) => data,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    let screen_state = ScreenState {
-        snapshot_id: sessions.next_snapshot_id(),
-        size: TerminalSize {
-            cols: snapshot.size.cols,
-            rows: snapshot.size.rows,
-        },
-        term: snapshot.term.clone(),
-        cursor: CursorState {
-            row: snapshot.cursor_pos.0,
-            col: snapshot.cursor_pos.1,
-            visible: snapshot.cursor_visible,
-        },
-        rows: snapshot.rows,
-        text: None,
-        elements: snapshot.elements,
-        content_hash: snapshot.content_hash,
-        style_map: None,
-        color_map: None,
-    };
-
-    let history = SnapshotHistory::new(paths::history_root(&effective_workspace.root), 100);
-    let session_key = metadata.name.as_deref().unwrap_or(metadata.id.0.as_str());
-    let baseline_loaded = if let Some(path) = baseline.as_ref() {
-        match history.load_file(Path::new(path)) {
-            Ok(loaded) => Some(loaded),
-            Err(error) => return Response::error(request_id, error),
+        Ok(SnapshotDiffOutcome::Diff(diff)) => {
+            Response::success(request_id, ResponseData::SnapshotDiff(diff))
         }
-    } else {
-        match history.latest_for_session(session_key) {
-            Ok(loaded) => loaded,
-            Err(error) => return Response::error(request_id, error),
+        Ok(SnapshotDiffOutcome::NoBaseline(result)) => {
+            Response::success(request_id, ResponseData::NoBaseline(result))
         }
-    };
-
-    let captured_at = Utc::now();
-    let saved_after = match history.save(SavedSnapshotRecord {
-        session_id: metadata.id.to_string(),
-        session_name: metadata.name.clone(),
-        workspace_root: effective_workspace.root.display().to_string(),
-        anchor_cwd: effective_workspace.anchor.display().to_string(),
-        captured_at,
-        content_hash: screen_state.content_hash,
-        snapshot: screen_state.clone(),
-    }) {
-        Ok(saved) => saved,
-        Err(error) => return Response::error(request_id, error),
-    };
-
-    let after_ref = SnapshotRef {
-        path: saved_after.path.display().to_string(),
-        session_id: Some(metadata.id.to_string()),
-        session_name: metadata.name.clone(),
-        content_hash: screen_state.content_hash,
-        captured_at: saved_after.captured_at.to_rfc3339(),
-    };
-
-    let Some(before_loaded) = baseline_loaded else {
-        return Response::success(
-            request_id,
-            ResponseData::NoBaseline(NoBaselineResult {
-                reason: "No prior saved snapshot exists for this session in the resolved workspace"
-                    .to_string(),
-                saved_snapshot: after_ref,
-            }),
-        );
-    };
-
-    let mut diff = compute_snapshot_diff(&before_loaded.record.snapshot, &screen_state);
-    diff.before_snapshot = snapshot_ref_from_loaded(&before_loaded);
-    diff.after_snapshot = after_ref;
-
-    Response::success(request_id, ResponseData::SnapshotDiff(diff))
-}
-
-fn diff_two_saved_files(request_id: &str, before_path: &str, after_path: &str) -> Response {
-    let history = SnapshotHistory::new(PathBuf::new(), 100);
-    let before_loaded = match history.load_file(Path::new(before_path)) {
-        Ok(loaded) => loaded,
-        Err(error) => return Response::error(request_id, error),
-    };
-    let after_loaded = match history.load_file(Path::new(after_path)) {
-        Ok(loaded) => loaded,
-        Err(error) => return Response::error(request_id, error),
-    };
-
-    let mut diff = compute_snapshot_diff(&before_loaded.record.snapshot, &after_loaded.record.snapshot);
-    diff.before_snapshot = snapshot_ref_from_loaded(&before_loaded);
-    diff.after_snapshot = snapshot_ref_from_loaded(&after_loaded);
-
-    Response::success(request_id, ResponseData::SnapshotDiff(diff))
-}
-
-fn snapshot_ref_from_loaded(loaded: &LoadedSnapshot) -> SnapshotRef {
-    SnapshotRef {
-        path: loaded.path.display().to_string(),
-        session_id: Some(loaded.record.session_id.clone()),
-        session_name: loaded.record.session_name.clone(),
-        content_hash: loaded.record.content_hash,
-        captured_at: loaded.record.captured_at.to_rfc3339(),
+        Err(error) => Response::error(request_id, error),
     }
 }
 
@@ -1654,10 +1373,11 @@ async fn handle_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::history::{history_session_dir_name, SavedSnapshotRecord};
     use agent_terminal_core::error::ErrorCode;
     use agent_terminal_core::protocol::Command;
-    use agent_terminal_core::snapshot::{RowEntry, TerminalSize};
-    use crate::daemon::history::history_session_dir_name;
+    use agent_terminal_core::snapshot::{CursorState, RowEntry, ScreenState, TerminalSize};
+    use chrono::Utc;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
@@ -1877,10 +1597,7 @@ mod tests {
             .write_all(serde_json::to_string(&snapshot_request).unwrap().as_bytes())
             .await
             .expect("write snapshot");
-        writer
-            .write_all(b"\n")
-            .await
-            .expect("snapshot newline");
+        writer.write_all(b"\n").await.expect("snapshot newline");
         writer.flush().await.expect("snapshot flush");
 
         response_line.clear();
@@ -1898,7 +1615,10 @@ mod tests {
         let entries = std::fs::read_dir(&saved_root)
             .expect("read saved history")
             .count();
-        assert!(entries >= 1, "snapshot history should contain at least one file");
+        assert!(
+            entries >= 1,
+            "snapshot history should contain at least one file"
+        );
 
         server_handle.abort();
         let _ = std::fs::remove_file(&socket_path);
@@ -1951,7 +1671,10 @@ mod tests {
 
         let spawn_response: Response =
             serde_json::from_str(&response_line).expect("parse spawn response");
-        assert!(spawn_response.success, "spawn should succeed with explicit workspace");
+        assert!(
+            spawn_response.success,
+            "spawn should succeed with explicit workspace"
+        );
 
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -2083,11 +1806,17 @@ mod tests {
             .join(".agent-terminal")
             .join("snapshots")
             .join(history_session_dir_name("ansi-persist-test"));
-        assert!(saved_root.exists(), "snapshot history dir should exist for ansi snapshot");
+        assert!(
+            saved_root.exists(),
+            "snapshot history dir should exist for ansi snapshot"
+        );
         let entries = std::fs::read_dir(&saved_root)
             .expect("read saved history")
             .count();
-        assert!(entries >= 1, "ansi snapshot history should contain at least one file");
+        assert!(
+            entries >= 1,
+            "ansi snapshot history should contain at least one file"
+        );
 
         server_handle.abort();
         let _ = std::fs::remove_file(&socket_path);
@@ -2175,7 +1904,9 @@ mod tests {
             .join("snapshots")
             .join(history_session_dir_name("ansi-dedupe-test"));
         assert_eq!(
-            std::fs::read_dir(&saved_root).expect("read saved history").count(),
+            std::fs::read_dir(&saved_root)
+                .expect("read saved history")
+                .count(),
             1,
             "identical ANSI snapshots should dedupe"
         );
@@ -2206,7 +1937,11 @@ mod tests {
             command: snapshot_request.command,
         };
         writer
-            .write_all(serde_json::to_string(&changed_snapshot_request).unwrap().as_bytes())
+            .write_all(
+                serde_json::to_string(&changed_snapshot_request)
+                    .unwrap()
+                    .as_bytes(),
+            )
             .await
             .expect("write changed snapshot");
         writer.write_all(b"\n").await.expect("changed newline");
@@ -2219,7 +1954,9 @@ mod tests {
             .expect("changed read");
 
         assert_eq!(
-            std::fs::read_dir(&saved_root).expect("read saved history").count(),
+            std::fs::read_dir(&saved_root)
+                .expect("read saved history")
+                .count(),
             2,
             "changed ANSI snapshot should create a second history file"
         );
@@ -2531,10 +2268,16 @@ mod tests {
 
         let before_path = workspace.path().join("before.json");
         let after_path = workspace.path().join("after.json");
-        std::fs::write(&before_path, serde_json::to_vec_pretty(&before_record).unwrap())
-            .expect("write before fixture");
-        std::fs::write(&after_path, serde_json::to_vec_pretty(&after_record).unwrap())
-            .expect("write after fixture");
+        std::fs::write(
+            &before_path,
+            serde_json::to_vec_pretty(&before_record).unwrap(),
+        )
+        .expect("write before fixture");
+        std::fs::write(
+            &after_path,
+            serde_json::to_vec_pretty(&after_record).unwrap(),
+        )
+        .expect("write after fixture");
 
         let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
             .await
