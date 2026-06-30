@@ -29,7 +29,9 @@ Examples:
     Spawn(SpawnArgs),
 
     /// Compare structured terminal state snapshots
-    #[command(after_help = "Examples:\n  agent-terminal diff snapshot\n  agent-terminal diff snapshot -s editor\n  agent-terminal diff snapshot --baseline /tmp/base.json")]
+    #[command(
+        after_help = "Examples:\n  agent-terminal diff snapshot\n  agent-terminal diff snapshot -s editor\n  agent-terminal diff snapshot --baseline /tmp/base.json"
+    )]
     Diff(DiffArgs),
 
     /// Kill a session and its child process
@@ -200,10 +202,20 @@ pub struct DiffSnapshotArgs {
     #[arg(long, value_name = "FILE", conflicts_with_all = ["before", "after"])]
     pub baseline: Option<String>,
 
-    #[arg(long, value_name = "FILE", requires = "after", conflicts_with = "baseline")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "after",
+        conflicts_with = "baseline"
+    )]
     pub before: Option<String>,
 
-    #[arg(long, value_name = "FILE", requires = "before", conflicts_with = "baseline")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "before",
+        conflicts_with = "baseline"
+    )]
     pub after: Option<String>,
 }
 
@@ -328,7 +340,11 @@ pub struct SnapshotArgs {
     ///
     /// Controls what data is included — use a subset to reduce token usage for LLM agents.
     /// Examples: 'text' (plain text only), 'text,color' (text + colors), 'text,style,color' (all)
-    #[arg(long = "render", default_value = "text,style,color", value_name = "FEATURES")]
+    #[arg(
+        long = "render",
+        default_value = "text,style,color",
+        value_name = "FEATURES"
+    )]
     pub render: String,
 
     /// Block until content_hash differs from this value

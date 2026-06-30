@@ -73,3 +73,4 @@ com[1-9].*
 lpt[1-9]
 lpt[1-9].*
 /.agent-terminal/snapshots
+.tokensave

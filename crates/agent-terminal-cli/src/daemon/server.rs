@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::{render_ansi_lines, RenderFeatures};
-use agent_terminal_core::input::encode_mouse_click_combined;
 use agent_terminal_core::protocol::{Command, Request, Response, ResponseData, SnapshotFormat};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -15,6 +14,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
+use crate::daemon::input::InputService;
 use crate::daemon::paths;
 use crate::daemon::pty::TermSize;
 use crate::daemon::session::{SessionId, SessionManager};
@@ -379,16 +379,6 @@ fn is_daemon_alive(pid_path: &Path) -> bool {
 
 /// Maximum request size in bytes (1 MB should be plenty for any reasonable request).
 const MAX_REQUEST_SIZE: usize = 1024 * 1024;
-
-/// Maximum scroll amount to prevent long-running requests.
-const MAX_SCROLL_AMOUNT: u32 = 1000;
-
-/// Maximum delay between keys in a sequence (10 seconds).
-/// Allows time for slow TUI animations while preventing DoS.
-const MAX_KEY_DELAY_MS: u32 = 10_000;
-
-/// Maximum keys in a sequence to prevent long-running requests.
-const MAX_KEY_SEQUENCE_LEN: usize = 32;
 
 /// Read a line with a maximum size limit to prevent memory DoS.
 ///
@@ -983,28 +973,16 @@ async fn handle_type(
     text: String,
     session: Option<String>,
 ) -> Response {
-    use agent_terminal_core::input::encode_text;
-
-    // Resolve session
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    // Encode the text (handles escape sequences like \n, \t)
-    let bytes = encode_text(&text);
-
-    // Write to session
-    match sessions.write_to_session(&session_id, &bytes).await {
-        Ok(()) => {
-            debug!("Typed {} bytes to session {}", bytes.len(), session_id);
-            Response::success(
-                request_id,
-                ResponseData::Ok {
-                    message: format!("Typed {} characters", text.len()),
-                },
-            )
-        }
+    match InputService::new(sessions)
+        .send_text(session.as_deref(), &text)
+        .await
+    {
+        Ok(sent) => Response::success(
+            request_id,
+            ResponseData::Ok {
+                message: format!("Typed {} characters", sent.char_count),
+            },
+        ),
         Err(e) => Response::error(request_id, e),
     }
 }
@@ -1020,91 +998,20 @@ async fn handle_key(
     delay_ms: u32,
     session: Option<String>,
 ) -> Response {
-    use agent_terminal_core::input::parse_key_sequence;
-
-    // Validate delay_ms to prevent DoS
-    if delay_ms > MAX_KEY_DELAY_MS {
-        return Response::error(
-            request_id,
-            ApiError::invalid_input_with_suggestion(
-                format!(
-                    "Key delay {}ms exceeds maximum {}ms",
-                    delay_ms, MAX_KEY_DELAY_MS
-                ),
-                "Use a smaller delay (<= 10000ms). For longer waits, use multiple key commands.",
-            ),
-        );
-    }
-
-    // Resolve session
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    // Get application cursor mode for proper arrow key encoding.
-    // TUI apps like dialog, vim, htop enable this mode (DECCKM) and expect
-    // arrow keys to send SS3 sequences (\x1bO) instead of CSI (\x1b[).
-    let app_cursor = sessions
-        .get_application_cursor_mode(&session_id)
+    match InputService::new(sessions)
+        .send_keys(session.as_deref(), &key, delay_ms)
         .await
-        .unwrap_or(false);
-
-    // Parse key sequence (handles single keys, combos, and space-separated sequences)
-    let sequence = match parse_key_sequence(&key, app_cursor) {
-        Some(seq) => seq,
-        None => {
-            return Response::error(
-                request_id,
-                ApiError::invalid_input_with_suggestion(
-                    format!("Invalid key: '{}'", key),
-                    "Use named keys (Enter, Tab, Escape, F1), combos (Control+C, Meta+F), \
-                     or space-separated sequences (\"Control+X m\"). Run 'agent-terminal press --help' for examples.",
-                ),
-            );
+    {
+        Ok(sent) => {
+            let message = if sent.key_count == 1 {
+                format!("Sent key: {}", key)
+            } else {
+                format!("Sent {} keys: {}", sent.key_count, key)
+            };
+            Response::success(request_id, ResponseData::Ok { message })
         }
-    };
-
-    // Validate sequence length to prevent DoS
-    if sequence.len() > MAX_KEY_SEQUENCE_LEN {
-        return Response::error(
-            request_id,
-            ApiError::invalid_input_with_suggestion(
-                format!(
-                    "Key sequence has {} keys, maximum is {}",
-                    sequence.len(),
-                    MAX_KEY_SEQUENCE_LEN
-                ),
-                "Split long sequences into multiple key commands (max 32 keys).",
-            ),
-        );
+        Err(e) => Response::error(request_id, e),
     }
-
-    // Send each key in the sequence
-    let key_count = sequence.len();
-    for (i, bytes) in sequence.into_iter().enumerate() {
-        // Apply inter-key delay (but not before the first key)
-        if i > 0 && delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(u64::from(delay_ms))).await;
-        }
-
-        if let Err(e) = sessions.write_to_session(&session_id, &bytes).await {
-            return Response::error(request_id, e);
-        }
-    }
-
-    debug!(
-        "Sent {} key(s) '{}' to session {}",
-        key_count, key, session_id
-    );
-
-    let message = if key_count == 1 {
-        format!("Sent key: {}", key)
-    } else {
-        format!("Sent {} keys: {}", key_count, key)
-    };
-
-    Response::success(request_id, ResponseData::Ok { message })
 }
 
 /// Handle click command - click at a specific row/column coordinate.
@@ -1115,28 +1022,18 @@ async fn handle_click(
     col: u16,
     session: Option<String>,
 ) -> Response {
-    // Resolve session
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    // Generate mouse click sequence (encode_mouse_click_combined takes col, row)
-    let click_bytes = encode_mouse_click_combined(col, row);
-
-    // Send the click
-    if let Err(e) = sessions.write_to_session(&session_id, &click_bytes).await {
-        return Response::error(request_id, e);
+    match InputService::new(sessions)
+        .send_click(session.as_deref(), row, col)
+        .await
+    {
+        Ok(()) => Response::success(
+            request_id,
+            ResponseData::Ok {
+                message: format!("Clicked at row {}, col {}", row, col),
+            },
+        ),
+        Err(e) => Response::error(request_id, e),
     }
-
-    debug!("Clicked at ({}, {}) in session {}", row, col, session_id);
-
-    Response::success(
-        request_id,
-        ResponseData::Ok {
-            message: format!("Clicked at row {}, col {}", row, col),
-        },
-    )
 }
 
 /// Handle scroll command.
@@ -1147,57 +1044,24 @@ async fn handle_scroll(
     amount: u32,
     session: Option<String>,
 ) -> Response {
-    use agent_terminal_core::input::encode_scroll;
-
-    if amount > MAX_SCROLL_AMOUNT {
-        return Response::error(
-            request_id,
-            ApiError::invalid_input_with_suggestion(
-                format!(
-                    "Scroll amount {} exceeds maximum {}",
-                    amount, MAX_SCROLL_AMOUNT
-                ),
-                "Use a smaller scroll amount (<= 1000).",
-            ),
-        );
-    }
-
-    // Resolve session
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    // Get terminal size and scroll at center
-    let (scroll_x, scroll_y) = match sessions.get_terminal_size(&session_id).await {
-        Ok(size) => (size.cols / 2, size.rows / 2),
-        Err(_) => (40, 12), // Fallback if session gone mid-request
-    };
-
-    // Send scroll events
-    for _ in 0..amount {
-        let scroll_bytes = encode_scroll(direction, scroll_x, scroll_y);
-        if let Err(e) = sessions.write_to_session(&session_id, &scroll_bytes).await {
-            return Response::error(request_id, e);
+    match InputService::new(sessions)
+        .send_scroll(session.as_deref(), direction, amount)
+        .await
+    {
+        Ok(sent) => {
+            let dir_str = match direction {
+                agent_terminal_core::protocol::ScrollDirection::Up => "up",
+                agent_terminal_core::protocol::ScrollDirection::Down => "down",
+            };
+            Response::success(
+                request_id,
+                ResponseData::Ok {
+                    message: format!("Scrolled {} {} times", dir_str, sent.amount),
+                },
+            )
         }
+        Err(e) => Response::error(request_id, e),
     }
-
-    let dir_str = match direction {
-        agent_terminal_core::protocol::ScrollDirection::Up => "up",
-        agent_terminal_core::protocol::ScrollDirection::Down => "down",
-    };
-
-    debug!(
-        "Scrolled {} {} times in session {}",
-        dir_str, amount, session_id
-    );
-
-    Response::success(
-        request_id,
-        ResponseData::Ok {
-            message: format!("Scrolled {} {} times", dir_str, amount),
-        },
-    )
 }
 
 /// Handle resize command.
@@ -1208,31 +1072,16 @@ async fn handle_resize(
     rows: u16,
     session: Option<String>,
 ) -> Response {
-    // Validate dimensions
-    if cols == 0 || rows == 0 {
-        return Response::error(
+    match InputService::new(sessions)
+        .resize(session.as_deref(), cols, rows)
+        .await
+    {
+        Ok(()) => Response::success(
             request_id,
-            ApiError::invalid_input("Terminal dimensions must be greater than 0"),
-        );
-    }
-
-    // Resolve session
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    // Resize the session
-    match sessions.resize_session(&session_id, cols, rows).await {
-        Ok(()) => {
-            debug!("Resized session {} to {}x{}", session_id, cols, rows);
-            Response::success(
-                request_id,
-                ResponseData::Ok {
-                    message: format!("Resized terminal to {}x{}", cols, rows),
-                },
-            )
-        }
+            ResponseData::Ok {
+                message: format!("Resized terminal to {}x{}", cols, rows),
+            },
+        ),
         Err(e) => Response::error(request_id, e),
     }
 }
@@ -1374,7 +1223,6 @@ async fn handle_shutdown(
 mod tests {
     use super::*;
     use crate::daemon::history::{history_session_dir_name, SavedSnapshotRecord};
-    use agent_terminal_core::error::ErrorCode;
     use agent_terminal_core::protocol::Command;
     use agent_terminal_core::snapshot::{CursorState, RowEntry, ScreenState, TerminalSize};
     use chrono::Utc;
@@ -1479,61 +1327,6 @@ mod tests {
         let _ = std::fs::remove_file(&socket_path);
         let _ = std::fs::remove_file(&pid_path);
         let _ = std::fs::remove_dir_all(&base_dir);
-    }
-
-    #[tokio::test]
-    async fn test_scroll_rejects_large_amount() {
-        let short_id = Uuid::new_v4().simple().to_string();
-        let socket_path = std::path::PathBuf::from("/tmp")
-            .join(format!("agent-terminal-scroll-{}.sock", &short_id[..8]));
-        let pid_path = socket_path.with_extension("pid");
-
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
-            .await
-            .expect("Failed to bind server");
-
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(2), server.run()).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let stream = UnixStream::connect(&socket_path)
-            .await
-            .expect("Failed to connect");
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-
-        let request = Request {
-            id: "scroll-1".to_string(),
-            command: Command::Scroll {
-                direction: agent_terminal_core::protocol::ScrollDirection::Down,
-                amount: MAX_SCROLL_AMOUNT + 1,
-                session: None,
-            },
-        };
-        let request_json = serde_json::to_string(&request).unwrap();
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        let mut response_line = String::new();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let response: Response = serde_json::from_str(&response_line).expect("parse response");
-        assert!(!response.success);
-        let error = response.error.expect("error response");
-        assert_eq!(error.code, ErrorCode::InvalidInput);
-
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
-        let _ = std::fs::remove_file(&pid_path);
     }
 
     #[tokio::test]
@@ -2564,507 +2357,6 @@ mod tests {
                 snap_response.data
             );
         }
-
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
-    }
-
-    #[tokio::test]
-    async fn test_type_command() {
-        let temp_dir = std::env::temp_dir();
-        let socket_path = temp_dir.join(format!("agent-terminal-type-{}.sock", std::process::id()));
-        let pid_path = socket_path.with_extension("pid");
-
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
-            .await
-            .expect("Failed to bind server");
-
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(5), server.run()).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let stream = UnixStream::connect(&socket_path)
-            .await
-            .expect("Failed to connect");
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-
-        // Spawn a cat session (echoes input)
-        let spawn_request = Request {
-            id: "spawn-1".to_string(),
-            command: Command::Spawn {
-                command: vec!["cat".to_string()],
-                session_name: Some("type-test".to_string()),
-                cwd: None,
-                workspace: None,
-                term: "xterm-256color".into(),
-                colorterm: None,
-                cols: None,
-                rows: None,
-            },
-        };
-        let request_json = serde_json::to_string(&spawn_request).unwrap();
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        let mut response_line = String::new();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let spawn_response: Response =
-            serde_json::from_str(&response_line).expect("parse spawn response");
-        assert!(spawn_response.success, "Spawn should succeed");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Type some text
-        let type_request = Request {
-            id: "type-1".to_string(),
-            command: Command::Type {
-                text: "Hello World".to_string(),
-                session: Some("type-test".to_string()),
-            },
-        };
-        let type_json = serde_json::to_string(&type_request).unwrap();
-        writer.write_all(type_json.as_bytes()).await.expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let type_response: Response =
-            serde_json::from_str(&response_line).expect("parse type response");
-        assert!(type_response.success, "Type should succeed");
-
-        // Give time for cat to echo
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Take a snapshot and verify the text appears
-        let snap_request = Request {
-            id: "snap-1".to_string(),
-            command: Command::Snapshot {
-                session: Some("type-test".to_string()),
-                workspace: None,
-                format: Some(SnapshotFormat::Ansi),
-                await_change: None,
-                settle_ms: 0,
-                timeout_ms: 30000,
-                render_features: RenderFeatures::full(),
-            },
-        };
-        let snap_json = serde_json::to_string(&snap_request).unwrap();
-        writer.write_all(snap_json.as_bytes()).await.expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let snap_response: Response =
-            serde_json::from_str(&response_line).expect("parse snap response");
-        assert!(snap_response.success, "Snapshot should succeed");
-
-        // Verify the typed text appears in the snapshot
-        if let Some(ResponseData::Snapshot { content, .. }) = snap_response.data {
-            assert!(
-                content.contains("Hello World"),
-                "Snapshot should contain typed text 'Hello World', got:\n{}",
-                content
-            );
-        } else {
-            panic!("Expected Snapshot response data");
-        }
-
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
-    }
-
-    #[tokio::test]
-    async fn test_key_command() {
-        let temp_dir = std::env::temp_dir();
-        let socket_path = temp_dir.join(format!("agent-terminal-key-{}.sock", std::process::id()));
-        let pid_path = socket_path.with_extension("pid");
-
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
-            .await
-            .expect("Failed to bind server");
-
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(5), server.run()).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let stream = UnixStream::connect(&socket_path)
-            .await
-            .expect("Failed to connect");
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-
-        // Spawn a cat session
-        let spawn_request = Request {
-            id: "spawn-1".to_string(),
-            command: Command::Spawn {
-                command: vec!["cat".to_string()],
-                session_name: Some("key-test".to_string()),
-                cwd: None,
-                workspace: None,
-                term: "xterm-256color".into(),
-                colorterm: None,
-                cols: None,
-                rows: None,
-            },
-        };
-        let request_json = serde_json::to_string(&spawn_request).unwrap();
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        let mut response_line = String::new();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Send a key
-        let key_request = Request {
-            id: "key-1".to_string(),
-            command: Command::Key {
-                key: "Enter".to_string(),
-                delay_ms: 0,
-                session: Some("key-test".to_string()),
-            },
-        };
-        let key_json = serde_json::to_string(&key_request).unwrap();
-        writer.write_all(key_json.as_bytes()).await.expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let key_response: Response =
-            serde_json::from_str(&response_line).expect("parse key response");
-        assert!(key_response.success, "Key should succeed");
-
-        // Test Ctrl+C (which will terminate cat)
-        let ctrlc_request = Request {
-            id: "key-2".to_string(),
-            command: Command::Key {
-                key: "Ctrl+C".to_string(),
-                delay_ms: 0,
-                session: Some("key-test".to_string()),
-            },
-        };
-        let ctrlc_json = serde_json::to_string(&ctrlc_request).unwrap();
-        writer
-            .write_all(ctrlc_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let ctrlc_response: Response =
-            serde_json::from_str(&response_line).expect("parse ctrl+c response");
-        assert!(ctrlc_response.success, "Ctrl+C should succeed");
-
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
-    }
-
-    #[tokio::test]
-    async fn test_key_rejects_large_delay() {
-        let short_id = Uuid::new_v4().simple().to_string();
-        let socket_path = std::path::PathBuf::from("/tmp")
-            .join(format!("agent-terminal-keydelay-{}.sock", &short_id[..8]));
-        let pid_path = socket_path.with_extension("pid");
-
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
-            .await
-            .expect("Failed to bind server");
-
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(2), server.run()).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let stream = UnixStream::connect(&socket_path)
-            .await
-            .expect("Failed to connect");
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-
-        // Try to send a key with delay exceeding MAX_KEY_DELAY_MS (10000)
-        let request = Request {
-            id: "key-delay-1".to_string(),
-            command: Command::Key {
-                key: "a b".to_string(),
-                delay_ms: MAX_KEY_DELAY_MS + 1,
-                session: None,
-            },
-        };
-        let request_json = serde_json::to_string(&request).unwrap();
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        let mut response_line = String::new();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let response: Response = serde_json::from_str(&response_line).expect("parse response");
-        assert!(!response.success);
-        let error = response.error.expect("error response");
-        assert_eq!(error.code, ErrorCode::InvalidInput);
-        assert!(error.message.contains("exceeds maximum"));
-
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
-        let _ = std::fs::remove_file(&pid_path);
-    }
-
-    #[tokio::test]
-    async fn test_click_command() {
-        let temp_dir = std::env::temp_dir();
-        let socket_path =
-            temp_dir.join(format!("agent-terminal-click-{}.sock", std::process::id()));
-        let pid_path = socket_path.with_extension("pid");
-
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
-            .await
-            .expect("Failed to bind server");
-
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(5), server.run()).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let stream = UnixStream::connect(&socket_path)
-            .await
-            .expect("Failed to connect");
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-
-        // Spawn a session
-        let spawn_request = Request {
-            id: "spawn-1".to_string(),
-            command: Command::Spawn {
-                command: vec!["cat".to_string()],
-                session_name: Some("click-test".to_string()),
-                cwd: None,
-                workspace: None,
-                term: "xterm-256color".into(),
-                colorterm: None,
-                cols: None,
-                rows: None,
-            },
-        };
-        let request_json = serde_json::to_string(&spawn_request).unwrap();
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        let mut response_line = String::new();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Click at coordinates (row 5, col 10)
-        let click_request = Request {
-            id: "click-1".to_string(),
-            command: Command::Click {
-                row: 5,
-                col: 10,
-                session: Some("click-test".to_string()),
-            },
-        };
-        let click_json = serde_json::to_string(&click_request).unwrap();
-        writer
-            .write_all(click_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let click_response: Response =
-            serde_json::from_str(&response_line).expect("parse click response");
-        assert!(
-            click_response.success,
-            "Click should succeed, got: {:?}",
-            click_response
-        );
-
-        // Verify the response message contains coordinates
-        if let Some(ResponseData::Ok { message }) = &click_response.data {
-            assert!(
-                message.contains("row 5") && message.contains("col 10"),
-                "Response should contain coordinates: {}",
-                message
-            );
-        } else {
-            panic!("Expected Ok response, got: {:?}", click_response.data);
-        }
-
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
-    }
-
-    #[tokio::test]
-    async fn test_scroll_command() {
-        use agent_terminal_core::protocol::ScrollDirection;
-
-        let temp_dir = std::env::temp_dir();
-        let socket_path =
-            temp_dir.join(format!("agent-terminal-scroll-{}.sock", std::process::id()));
-        let pid_path = socket_path.with_extension("pid");
-
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
-            .await
-            .expect("Failed to bind server");
-
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(5), server.run()).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let stream = UnixStream::connect(&socket_path)
-            .await
-            .expect("Failed to connect");
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-
-        // Spawn a session
-        let spawn_request = Request {
-            id: "spawn-1".to_string(),
-            command: Command::Spawn {
-                command: vec!["cat".to_string()],
-                session_name: Some("scroll-test".to_string()),
-                cwd: None,
-                workspace: None,
-                term: "xterm-256color".into(),
-                colorterm: None,
-                cols: None,
-                rows: None,
-            },
-        };
-        let request_json = serde_json::to_string(&spawn_request).unwrap();
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        let mut response_line = String::new();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Scroll up
-        let scroll_up_request = Request {
-            id: "scroll-1".to_string(),
-            command: Command::Scroll {
-                direction: ScrollDirection::Up,
-                amount: 3,
-                session: Some("scroll-test".to_string()),
-            },
-        };
-        let scroll_json = serde_json::to_string(&scroll_up_request).unwrap();
-        writer
-            .write_all(scroll_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let scroll_response: Response =
-            serde_json::from_str(&response_line).expect("parse scroll response");
-        assert!(scroll_response.success, "Scroll up should succeed");
-
-        // Scroll down
-        let scroll_down_request = Request {
-            id: "scroll-2".to_string(),
-            command: Command::Scroll {
-                direction: ScrollDirection::Down,
-                amount: 5,
-                session: Some("scroll-test".to_string()),
-            },
-        };
-        let scroll_json = serde_json::to_string(&scroll_down_request).unwrap();
-        writer
-            .write_all(scroll_json.as_bytes())
-            .await
-            .expect("write");
-        writer.write_all(b"\n").await.expect("newline");
-        writer.flush().await.expect("flush");
-
-        response_line.clear();
-        timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-            .await
-            .expect("timeout")
-            .expect("read");
-
-        let scroll_response: Response =
-            serde_json::from_str(&response_line).expect("parse scroll response");
-        assert!(scroll_response.success, "Scroll down should succeed");
 
         server_handle.abort();
         let _ = std::fs::remove_file(&socket_path);

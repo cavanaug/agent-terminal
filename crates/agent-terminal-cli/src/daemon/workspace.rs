@@ -86,8 +86,8 @@ mod tests {
         let non_git = temp.path().join("non-git");
         std::fs::create_dir_all(&non_git).expect("create non-git dir");
 
-        let resolved = resolve_workspace(None, non_git.clone(), |_| None)
-            .expect("workspace should resolve");
+        let resolved =
+            resolve_workspace(None, non_git.clone(), |_| None).expect("workspace should resolve");
 
         assert_eq!(resolved.root, non_git.canonicalize().unwrap());
         assert_eq!(resolved.anchor, non_git.canonicalize().unwrap());

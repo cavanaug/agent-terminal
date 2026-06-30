@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod history;
+pub mod input;
 pub mod paths;
 pub mod pty;
 pub mod server;

@@ -47,25 +47,25 @@ fn main() {
 fn cli_to_command(cli: &Cli) -> anyhow::Result<Option<Command>> {
     let cmd = match &cli.command {
         Commands::Spawn(args) => Some(Command::Spawn {
-                command: args.command.clone(),
-                session_name: args.name.clone(),
-                cwd: args.cwd.clone().or_else(|| {
-                    std::env::current_dir()
-                        .ok()
-                        .map(|p| p.to_string_lossy().into_owned())
-                }),
-                workspace: args.workspace.clone(),
-                term: args.xterm.term_value().to_string(),
-                colorterm: args.xterm.colorterm_value().map(String::from),
-                cols: args.geometry.map(|(c, _)| c),
-                rows: args.geometry.map(|(_, r)| r),
+            command: args.command.clone(),
+            session_name: args.name.clone(),
+            cwd: args.cwd.clone().or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
             }),
+            workspace: args.workspace.clone(),
+            term: args.xterm.term_value().to_string(),
+            colorterm: args.xterm.colorterm_value().map(String::from),
+            cols: args.geometry.map(|(c, _)| c),
+            rows: args.geometry.map(|(_, r)| r),
+        }),
         Commands::Kill(args) => Some(Command::Kill {
             session: args.session.clone(),
         }),
         Commands::Snapshot(args) => {
-            let render_features = RenderFeatures::parse(&args.render)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let render_features =
+                RenderFeatures::parse(&args.render).map_err(|e| anyhow::anyhow!("{e}"))?;
             Some(Command::Snapshot {
                 session: args.session.clone(),
                 workspace: args.workspace.clone(),

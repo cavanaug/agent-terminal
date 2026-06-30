@@ -67,7 +67,8 @@ impl SnapshotHistory {
         })?;
 
         if let Some(existing) = self.latest_for_session_dir(&session_dir)? {
-            if let (Some(existing_hash), Some(record_hash)) = (existing.content_hash, record.content_hash)
+            if let (Some(existing_hash), Some(record_hash)) =
+                (existing.content_hash, record.content_hash)
             {
                 if existing_hash == record_hash {
                     return Ok(SavedSnapshotRef {
@@ -86,8 +87,9 @@ impl SnapshotHistory {
             record.snapshot.snapshot_id
         );
         let path = session_dir.join(filename);
-        let json = serde_json::to_vec_pretty(&record)
-            .map_err(|error| ApiError::internal(format!("Failed to serialize snapshot record: {}", error)))?;
+        let json = serde_json::to_vec_pretty(&record).map_err(|error| {
+            ApiError::internal(format!("Failed to serialize snapshot record: {}", error))
+        })?;
         fs::write(&path, json).map_err(|error| {
             ApiError::command_failed_with_suggestion(
                 format!(
@@ -114,18 +116,22 @@ impl SnapshotHistory {
         self.root.join(history_session_dir_name(session_key))
     }
 
-    pub fn latest_for_session(&self, session_key: &str) -> Result<Option<LoadedSnapshot>, ApiError> {
+    pub fn latest_for_session(
+        &self,
+        session_key: &str,
+    ) -> Result<Option<LoadedSnapshot>, ApiError> {
         let session_dir = self.root.join(history_session_dir_name(session_key));
         self.nth_latest_for_session_dir(&session_dir, 0)
     }
 
     pub fn load_file(&self, path: &Path) -> Result<LoadedSnapshot, ApiError> {
-        let bytes = fs::read(path).map_err(|error| {
-            ApiError::invalid_input_with_suggestion(
+        let bytes =
+            fs::read(path).map_err(|error| {
+                ApiError::invalid_input_with_suggestion(
                 format!("Snapshot file '{}' could not be read: {}", path.display(), error),
                 "Provide a valid snapshot JSON file produced by agent-terminal snapshot history",
             )
-        })?;
+            })?;
         let record: SavedSnapshotRecord = serde_json::from_slice(&bytes).map_err(|error| {
             ApiError::invalid_input_with_suggestion(
                 format!(
@@ -143,7 +149,10 @@ impl SnapshotHistory {
         })
     }
 
-    fn latest_for_session_dir(&self, session_dir: &Path) -> Result<Option<SavedSnapshotRef>, ApiError> {
+    fn latest_for_session_dir(
+        &self,
+        session_dir: &Path,
+    ) -> Result<Option<SavedSnapshotRef>, ApiError> {
         let Some(path) = self.nth_latest_path_for_session_dir(session_dir, 0)? else {
             return Ok(None);
         };
@@ -179,7 +188,9 @@ impl SnapshotHistory {
         }
 
         let mut entries: Vec<PathBuf> = fs::read_dir(session_dir)
-            .map_err(|error| ApiError::internal(format!("Failed to read session history dir: {}", error)))?
+            .map_err(|error| {
+                ApiError::internal(format!("Failed to read session history dir: {}", error))
+            })?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
             .collect();
@@ -194,7 +205,9 @@ impl SnapshotHistory {
 
     fn prune_oldest(&self, session_dir: &Path) -> Result<(), ApiError> {
         let mut entries: Vec<PathBuf> = fs::read_dir(session_dir)
-            .map_err(|error| ApiError::internal(format!("Failed to read session history dir: {}", error)))?
+            .map_err(|error| {
+                ApiError::internal(format!("Failed to read session history dir: {}", error))
+            })?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
             .collect();
@@ -296,7 +309,9 @@ mod tests {
         let store = SnapshotHistory::new(temp.path().to_path_buf(), 100);
         let record = record_for("editor", Some("editor"), temp.path(), 1, "same", Some(42));
 
-        let first = store.save(record.clone()).expect("first save should succeed");
+        let first = store
+            .save(record.clone())
+            .expect("first save should succeed");
         let second = store.save(record).expect("second save should succeed");
 
         assert_eq!(first.path, second.path);
@@ -309,10 +324,24 @@ mod tests {
         let store = SnapshotHistory::new(temp.path().to_path_buf(), 100);
 
         let first = store
-            .save(record_for("editor", Some("editor"), temp.path(), 1, "first", None))
+            .save(record_for(
+                "editor",
+                Some("editor"),
+                temp.path(),
+                1,
+                "first",
+                None,
+            ))
             .expect("first save should succeed");
         let second = store
-            .save(record_for("editor", Some("editor"), temp.path(), 2, "second", None))
+            .save(record_for(
+                "editor",
+                Some("editor"),
+                temp.path(),
+                2,
+                "second",
+                None,
+            ))
             .expect("second save should succeed");
 
         assert_ne!(first.path, second.path);
@@ -325,19 +354,24 @@ mod tests {
         let store = SnapshotHistory::new(temp.path().to_path_buf(), 100);
 
         store
-            .save(record_for("default-id", Some("default"), temp.path(), 1, "default", Some(1)))
+            .save(record_for(
+                "default-id",
+                Some("default"),
+                temp.path(),
+                1,
+                "default",
+                Some(1),
+            ))
             .expect("default save should succeed");
         store
-            .save(
-                record_for(
-                    "invalid-id",
-                    Some("../bad session"),
-                    temp.path(),
-                    2,
-                    "invalid",
-                    Some(2),
-                ),
-            )
+            .save(record_for(
+                "invalid-id",
+                Some("../bad session"),
+                temp.path(),
+                2,
+                "invalid",
+                Some(2),
+            ))
             .expect("invalid-name save should succeed");
 
         let default_dir = store.session_dir_for("default-id", Some("default"));
@@ -345,11 +379,15 @@ mod tests {
 
         assert_ne!(default_dir, invalid_dir);
         assert_eq!(
-            std::fs::read_dir(&default_dir).expect("read default dir").count(),
+            std::fs::read_dir(&default_dir)
+                .expect("read default dir")
+                .count(),
             1
         );
         assert_eq!(
-            std::fs::read_dir(&invalid_dir).expect("read invalid dir").count(),
+            std::fs::read_dir(&invalid_dir)
+                .expect("read invalid dir")
+                .count(),
             1
         );
     }
