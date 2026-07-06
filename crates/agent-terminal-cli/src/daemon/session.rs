@@ -64,7 +64,7 @@ impl From<&str> for SessionId {
     }
 }
 
-/// Snapshot data returned from `SessionManager::get_snapshot_data`.
+/// Snapshot data returned from `SessionManager::get_snapshot_data_with_options`.
 pub struct SnapshotData {
     pub text: String,
     pub cursor_pos: (u16, u16),
@@ -419,33 +419,6 @@ impl SessionManager {
                     .ok_or_else(|| ApiError::session_not_found(id_or_name))
             }
         }
-    }
-
-    /// Get snapshot data for a session with all features enabled (default).
-    ///
-    /// Drains pending PTY output to terminal emulator before capturing snapshot.
-    ///
-    /// Uses a read lock on sessions since all operations use interior mutability,
-    /// avoiding potential deadlocks from holding a write lock during I/O.
-    ///
-    /// If `with_elements` is true, element detection runs to identify
-    /// UI elements like buttons, checkboxes, and menu items.
-    pub async fn get_snapshot_data(
-        &self,
-        id: &SessionId,
-        with_elements: bool,
-    ) -> Result<SnapshotData, ApiError> {
-        self.get_snapshot_data_with_options(
-            id,
-            SnapshotOptions {
-                with_elements,
-                with_content_hash: with_elements,
-                with_rows: true,
-                with_clusters: true,
-            },
-            RenderFeatures::full(),
-        )
-        .await
     }
 
     /// Get snapshot data with explicit output controls.
@@ -1078,7 +1051,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let snapshot = manager
-            .get_snapshot_data(&id, false)
+            .get_snapshot_data_with_options(
+                &id,
+                SnapshotOptions {
+                    with_elements: false,
+                    with_content_hash: false,
+                    with_rows: true,
+                    with_clusters: true,
+                },
+                RenderFeatures::full(),
+            )
             .await
             .expect("Failed to get snapshot");
 

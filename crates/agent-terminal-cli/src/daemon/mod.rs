@@ -9,4 +9,5 @@ pub mod server;
 pub mod session;
 pub mod snapshot;
 pub mod terminal;
+pub mod wait;
 pub mod workspace;

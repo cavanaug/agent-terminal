@@ -22,6 +22,7 @@ use crate::daemon::snapshot::{
     CaptureSnapshotRequest, LiveSnapshotDiffRequest, SavedSnapshotDiffRequest, SnapshotDiffOutcome,
     SnapshotService,
 };
+use crate::daemon::wait::WaitService;
 use crate::daemon::workspace::{detect_git_root, resolve_workspace};
 
 /// Maximum number of concurrent client connections to prevent resource exhaustion.
@@ -1095,96 +1096,19 @@ async fn handle_wait_for(
     regex: Option<bool>,
     session: Option<String>,
 ) -> Response {
-    use std::time::{Duration, Instant};
-
-    const POLL_INTERVAL_MS: u64 = 100;
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(30000));
-    let use_regex = regex.unwrap_or(false);
-
-    // Resolve session first
-    let session_id = match sessions.resolve_session(session.as_deref()).await {
-        Ok(id) => id,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    // Compile regex if needed.
-    // Limit compiled pattern size to prevent slow compilation.
-    let compiled_regex = if use_regex {
-        match regex::RegexBuilder::new(&pattern)
-            .size_limit(256 * 1024) // 256KB compiled size limit
-            .build()
-        {
-            Ok(r) => Some(r),
-            Err(e) => {
-                return Response::error(
-                    request_id,
-                    ApiError::invalid_input_with_suggestion(
-                        format!("Invalid regex pattern: {}", e),
-                        "Check your regex syntax. Common issues: unescaped special chars, unbalanced parentheses, or pattern too complex.",
-                    ),
-                );
-            }
-        }
-    } else {
-        None
-    };
-
-    let start = Instant::now();
-
-    // Poll loop
-    loop {
-        // Check timeout first
-        let elapsed = start.elapsed();
-        if elapsed >= timeout {
-            return Response::error(
-                request_id,
-                ApiError::command_failed_with_suggestion(
-                    format!(
-                        "Timeout waiting for '{}' after {}ms",
-                        pattern,
-                        elapsed.as_millis()
-                    ),
-                    "The pattern was not found within the timeout. Try increasing --timeout or check if the expected text actually appears.",
-                ),
-            );
-        }
-
-        // Get current screen text (no elements needed for wait_for)
-        let snapshot = match sessions.get_snapshot_data(&session_id, false).await {
-            Ok(data) => data,
-            Err(e) => return Response::error(request_id, e),
-        };
-
-        // Check for match
-        let matched = if let Some(ref re) = compiled_regex {
-            re.find(&snapshot.text).map(|m| m.as_str().to_string())
-        } else {
-            // Plain text search
-            if snapshot.text.contains(&pattern) {
-                Some(pattern.clone())
-            } else {
-                None
-            }
-        };
-
-        if let Some(matched_text) = matched {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            debug!(
-                "Found '{}' after {}ms in session {}",
-                matched_text, elapsed_ms, session_id
-            );
-            return Response::success(
-                request_id,
-                ResponseData::WaitForResult {
-                    found: true,
-                    matched_text: Some(matched_text),
-                    elapsed_ms,
-                },
-            );
-        }
-
-        // Wait before next poll
-        tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    match WaitService::new(sessions)
+        .wait_for(session.as_deref(), &pattern, timeout_ms, regex)
+        .await
+    {
+        Ok(outcome) => Response::success(
+            request_id,
+            ResponseData::WaitForResult {
+                found: true,
+                matched_text: Some(outcome.matched_text),
+                elapsed_ms: outcome.elapsed_ms,
+            },
+        ),
+        Err(e) => Response::error(request_id, e),
     }
 }
 
