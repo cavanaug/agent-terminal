@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 use crate::format::{RenderFeatures, RowRange};
+use crate::keys::{parse_notation, parse_press_args, Key, PasteMode};
 use crate::snapshot::ScreenSnapshot;
 
 /// Default render features for snapshots — all features enabled.
@@ -119,47 +120,294 @@ pub enum Command {
         #[serde(default = "default_true")]
         update_baseline: bool,
     },
-    /// Type text at cursor.
-    Type {
-        text: String,
+    /// Send input (`send` / `type` / `press`), then observe the result.
+    Send {
         session: Option<String>,
-    },
-    /// Send a key, key combo, or key sequence.
-    Key {
-        key: String,
+        payload: SendPayload,
+        /// Delay between inputs (`send`) or keys (`press`), in ms (max 10000).
         #[serde(default)]
         delay_ms: u32,
-        session: Option<String>,
+        #[serde(default)]
+        observe: Observe,
     },
-    /// Click at a specific row/column coordinate.
+    /// Click a cell, an element ref or on-screen text, then observe.
     Click {
-        row: u16,
-        col: u16,
         session: Option<String>,
+        target: ClickTarget,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default)]
+        double: bool,
+        #[serde(default)]
+        observe: Observe,
     },
-    /// Scroll the terminal.
+    /// Scroll (mouse wheel, or arrows on the alternate screen), then observe.
     Scroll {
+        session: Option<String>,
         direction: ScrollDirection,
         amount: u32,
-        session: Option<String>,
+        #[serde(default)]
+        observe: Observe,
     },
     /// List all active sessions.
     ListSessions,
-    /// Resize the terminal.
+    /// Resize the terminal, then observe.
     Resize {
         cols: u16,
         rows: u16,
         session: Option<String>,
+        #[serde(default)]
+        observe: Observe,
     },
-    /// Wait for text to appear.
-    WaitFor {
-        pattern: String,
-        timeout_ms: Option<u64>,
-        regex: Option<bool>,
+    /// Wait for a screen condition or the process exit.
+    Wait {
         session: Option<String>,
+        #[serde(default)]
+        condition: WaitCondition,
+        /// Total budget (default [`DEFAULT_TIMEOUT_MS`]).
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        /// Also return a snapshot in this format.
+        #[serde(default)]
+        snapshot: Option<SnapshotFormat>,
     },
     /// Shutdown the daemon gracefully.
     Shutdown,
+}
+
+/// Default budget for `wait` and the observe flags, in ms.
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+/// Largest `--delay`, in ms.
+pub const MAX_DELAY_MS: u32 = 10_000;
+
+/// Largest number of keys one `press` may send (after `--repeat`).
+pub const MAX_PRESS_KEYS: usize = 256;
+
+/// Largest encoded input one `send` / `type` may write.
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+
+/// Largest `scroll` amount.
+pub const MAX_SCROLL_AMOUNT: u32 = 1000;
+
+fn one() -> u32 {
+    1
+}
+
+/// What `send` / `type` / `press` deliver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SendPayload {
+    /// Vim key notation (`send`), e.g. `ihello<Esc>:wq<CR>`.
+    Notation { text: String },
+    /// Literal text (`type`).
+    Text {
+        text: String,
+        #[serde(default)]
+        paste: PasteMode,
+    },
+    /// Key tokens (`press`); each element is split on whitespace. The whole
+    /// list is sent `repeat` times.
+    Keys {
+        keys: Vec<String>,
+        #[serde(default = "one")]
+        repeat: u32,
+    },
+}
+
+impl SendPayload {
+    /// Parse a payload without encoding it: catches unknown keys and bad
+    /// limits before any daemon round trip.
+    pub fn check(&self, delay_ms: u32) -> Result<(), ApiError> {
+        if delay_ms > MAX_DELAY_MS {
+            return Err(ApiError::invalid_input_with_suggestion(
+                format!("--delay {delay_ms} exceeds the maximum of {MAX_DELAY_MS} ms"),
+                "Use a smaller delay, or several commands",
+            ));
+        }
+        match self {
+            SendPayload::Notation { text } => {
+                parse_notation(text)?;
+            }
+            SendPayload::Text { .. } => {}
+            SendPayload::Keys { .. } => {
+                self.keys()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys of a [`SendPayload::Keys`] payload, repeated and checked
+    /// against [`MAX_PRESS_KEYS`]. Empty for other payloads.
+    pub fn keys(&self) -> Result<Vec<Key>, ApiError> {
+        let SendPayload::Keys { keys, repeat } = self else {
+            return Ok(Vec::new());
+        };
+        if *repeat == 0 {
+            return Err(ApiError::invalid_input_with_suggestion(
+                "--repeat must be at least 1",
+                "e.g. 'press Down --repeat 3'",
+            ));
+        }
+        let once = parse_press_args(keys)?;
+        let total = once.len().saturating_mul(*repeat as usize);
+        if total > MAX_PRESS_KEYS {
+            return Err(ApiError::invalid_input_with_suggestion(
+                format!("press would send {total} keys; the maximum is {MAX_PRESS_KEYS}"),
+                "Split the keys over several commands",
+            ));
+        }
+        Ok(once.iter().copied().cycle().take(total).collect())
+    }
+}
+
+/// Act-and-observe flags: after the input is sent, wait for a condition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observe {
+    /// Wait until this text appears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Wait until this regex matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_regex: Option<String>,
+    /// Wait until the screen hash differs from the pre-input hash.
+    #[serde(default)]
+    pub until_change: bool,
+    /// Then wait until the screen has been unchanged for this long (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
+    /// Total budget for waiting (default [`DEFAULT_TIMEOUT_MS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Return a snapshot in this format after waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotFormat>,
+}
+
+impl Observe {
+    /// True when the command has to wait after sending.
+    pub fn waits(&self) -> bool {
+        self.until.is_some()
+            || self.until_regex.is_some()
+            || self.until_change
+            || self.settle_ms.is_some()
+    }
+
+    /// The waiting budget in ms.
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)
+    }
+
+    /// At most one of `--until`, `--until-regex`, `--until-change`.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let primaries = usize::from(self.until.is_some())
+            + usize::from(self.until_regex.is_some())
+            + usize::from(self.until_change);
+        if primaries > 1 {
+            return Err(ApiError::invalid_input_with_suggestion(
+                "--until, --until-regex and --until-change are mutually exclusive",
+                "Pick one condition; add --settle MS to also wait for quiet",
+            ));
+        }
+        if self.until.as_deref() == Some("") {
+            return Err(ApiError::invalid_input("--until needs non-empty text"));
+        }
+        Ok(())
+    }
+}
+
+/// What `wait` waits for. Exactly one primary condition (`text`, `regex`,
+/// `change`, `exit`), or none when `stable_ms` is given alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    /// Wait until `text` / `regex` is absent instead.
+    #[serde(default)]
+    pub gone: bool,
+    /// Wait until the screen hash differs from `change_from`, else from the
+    /// session's last pre-input hash, else from the current hash.
+    #[serde(default)]
+    pub change: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_from: Option<String>,
+    /// Then (or alone) wait until the screen is unchanged for this long (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_ms: Option<u64>,
+    /// Wait for the process to exit.
+    #[serde(default)]
+    pub exit: bool,
+}
+
+impl WaitCondition {
+    /// Enforce the combination rules (`INVALID_INPUT`).
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let primaries = usize::from(self.text.is_some())
+            + usize::from(self.regex.is_some())
+            + usize::from(self.change)
+            + usize::from(self.exit);
+        let usage = "Use one of: wait TEXT | wait -r RE | wait --change [HASH] | wait --exit | wait --stable MS";
+        if primaries > 1 {
+            return Err(ApiError::invalid_input_with_suggestion(
+                "wait takes exactly one of TEXT, --regex, --change, --exit",
+                usage,
+            ));
+        }
+        if primaries == 0 && self.stable_ms.is_none() {
+            return Err(ApiError::invalid_input_with_suggestion(
+                "wait needs a condition",
+                usage,
+            ));
+        }
+        if self.gone && self.text.is_none() && self.regex.is_none() {
+            return Err(ApiError::invalid_input_with_suggestion(
+                "--gone needs TEXT or --regex",
+                "e.g. 'wait --gone Loading'",
+            ));
+        }
+        if self.text.as_deref() == Some("") {
+            return Err(ApiError::invalid_input("wait needs non-empty TEXT"));
+        }
+        if let Some(hash) = &self.change_from {
+            if !is_screen_hash(hash) {
+                return Err(ApiError::invalid_input_with_suggestion(
+                    format!("'{hash}' is not a screen hash (16 hex characters)"),
+                    "Take the hash from a snapshot header or 'data.hash', or use plain --change",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 16 hex characters, as produced by `screen_hash` (which uses lowercase).
+pub fn is_screen_hash(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What `click` targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClickTarget {
+    /// A cell (0-based).
+    Cell { row: u16, col: u16 },
+    /// An element ref from the last `snapshot --elements` (`@e3`).
+    Ref { reference: String },
+    /// The centre of the `nth` (1-based) occurrence of literal text.
+    Text { text: String, nth: u32 },
+}
+
+/// Mouse button for `click`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
 }
 
 /// Snapshot output format.
@@ -245,14 +493,31 @@ pub enum ResponseData {
     SessionCreated { session_id: String, name: String },
     /// List of active sessions.
     Sessions { sessions: Vec<SessionInfo> },
-    /// Wait-for result with match info.
-    WaitForResult {
-        found: bool,
-        matched_text: Option<String>,
-        elapsed_ms: u64,
-    },
+    /// Result of an input command's observation or of `wait`.
+    Observed(ObserveReply),
     /// Generic success message.
     Ok { message: String },
+}
+
+/// What an input command observed after sending, or what `wait` saw.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObserveReply {
+    /// The text that matched `--until` / `--until-regex` / `wait TEXT|-r`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<String>,
+    /// Time spent waiting, in ms.
+    pub elapsed_ms: u64,
+    /// Screen hash at the end.
+    pub hash: String,
+    /// Exit code, for `wait --exit` (`None` when killed by a signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Signal name, for `wait --exit` when the process was killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// Snapshot requested with `--snapshot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotReply>,
 }
 
 /// A rendered snapshot.
@@ -438,6 +703,138 @@ mod tests {
         .unwrap();
         assert_eq!(info.status, SessionStatusKind::Exited);
         assert_eq!(info.exit_code, Some(3));
+    }
+
+    #[test]
+    fn send_command_roundtrip_and_defaults() {
+        let cmd = Command::Send {
+            session: Some("s".into()),
+            payload: SendPayload::Text {
+                text: "a\nb".into(),
+                paste: PasteMode::Never,
+            },
+            delay_ms: 0,
+            observe: Observe {
+                until: Some("$ ".into()),
+                settle_ms: Some(100),
+                snapshot: Some(SnapshotFormat::Json),
+                ..Observe::default()
+            },
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
+
+        let minimal: Command = serde_json::from_str(
+            r#"{"action":"send","session":null,"payload":{"kind":"keys","keys":["Tab"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            minimal,
+            Command::Send {
+                session: None,
+                payload: SendPayload::Keys {
+                    keys: vec!["Tab".into()],
+                    repeat: 1
+                },
+                delay_ms: 0,
+                observe: Observe::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn payload_check_catches_bad_keys_and_limits() {
+        let notation = |t: &str| SendPayload::Notation { text: t.into() };
+        assert!(notation("echo hi<CR>").check(0).is_ok());
+        assert_eq!(
+            notation("<Foo>").check(0).unwrap_err().code,
+            crate::error::ErrorCode::UnknownKey
+        );
+        assert_eq!(
+            notation("x").check(MAX_DELAY_MS + 1).unwrap_err().code,
+            crate::error::ErrorCode::InvalidInput
+        );
+        let keys = |k: &[&str], repeat| SendPayload::Keys {
+            keys: k.iter().map(|s| s.to_string()).collect(),
+            repeat,
+        };
+        assert_eq!(keys(&["Down"], 3).keys().unwrap().len(), 3);
+        assert_eq!(
+            keys(&["Tab Enter"], 2).keys().unwrap(),
+            keys(&["Tab", "Enter", "Tab", "Enter"], 1).keys().unwrap()
+        );
+        assert!(keys(&["a"], 256).keys().is_ok());
+        assert!(keys(&["a"], 257).keys().is_err());
+        assert!(keys(&["a"], 0).keys().is_err());
+        assert_eq!(
+            keys(&["Hyper+x"], 1).check(0).unwrap_err().code,
+            crate::error::ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn observe_flags() {
+        assert!(!Observe::default().waits());
+        assert_eq!(Observe::default().timeout_ms(), DEFAULT_TIMEOUT_MS);
+        let settle = Observe {
+            settle_ms: Some(1),
+            ..Observe::default()
+        };
+        assert!(settle.waits());
+        let both = Observe {
+            until: Some("x".into()),
+            until_change: true,
+            ..Observe::default()
+        };
+        assert!(both.validate().is_err());
+        assert!(settle.validate().is_ok());
+    }
+
+    #[test]
+    fn wait_condition_validation() {
+        let ok = |c: WaitCondition| c.validate().is_ok();
+        let text = WaitCondition {
+            text: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(ok(text.clone()));
+        assert!(ok(WaitCondition {
+            gone: true,
+            stable_ms: Some(5),
+            ..text.clone()
+        }));
+        assert!(ok(WaitCondition {
+            stable_ms: Some(5),
+            ..Default::default()
+        }));
+        assert!(ok(WaitCondition {
+            exit: true,
+            ..Default::default()
+        }));
+        assert!(ok(WaitCondition {
+            change: true,
+            change_from: Some("0123456789abcdef".into()),
+            ..Default::default()
+        }));
+        assert!(!ok(WaitCondition::default()));
+        assert!(!ok(WaitCondition {
+            exit: true,
+            ..text.clone()
+        }));
+        assert!(!ok(WaitCondition {
+            regex: Some("a".into()),
+            ..text
+        }));
+        assert!(!ok(WaitCondition {
+            gone: true,
+            exit: true,
+            ..Default::default()
+        }));
+        assert!(!ok(WaitCondition {
+            change: true,
+            change_from: Some("nothex".into()),
+            ..Default::default()
+        }));
     }
 
     #[test]

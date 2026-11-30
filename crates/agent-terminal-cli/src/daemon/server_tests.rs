@@ -1,7 +1,9 @@
 use super::*;
 use agent_terminal_core::error::ErrorCode;
 use agent_terminal_core::format::{RenderFeatures, RowRange};
-use agent_terminal_core::protocol::{Command, SnapshotFormat, SnapshotReply, PROTOCOL_VERSION};
+use agent_terminal_core::protocol::{
+    Command, Observe, SendPayload, SnapshotFormat, SnapshotReply, WaitCondition, PROTOCOL_VERSION,
+};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -171,11 +173,14 @@ impl TestDaemon {
     }
 
     async fn wait_text(&mut self, session: &str, text: &str) {
-        self.ok(Command::WaitFor {
-            pattern: text.into(),
-            timeout_ms: Some(5000),
-            regex: None,
+        self.ok(Command::Wait {
             session: Some(session.into()),
+            condition: WaitCondition {
+                text: Some(text.into()),
+                ..WaitCondition::default()
+            },
+            timeout_ms: Some(5000),
+            snapshot: None,
         })
         .await;
     }
@@ -319,9 +324,13 @@ async fn diff_returns_previous_snapshot_as_baseline() {
     assert!(before.is_none());
     let first_id = after.snapshot_id;
 
-    d.ok(Command::Type {
-        text: "hello\r".into(),
+    d.ok(Command::Send {
         session: None,
+        payload: SendPayload::Notation {
+            text: "hello<CR>".into(),
+        },
+        delay_ms: 0,
+        observe: Observe::default(),
     })
     .await;
     d.wait_text(&name, "hello").await;

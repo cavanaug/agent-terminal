@@ -4,35 +4,14 @@
 //! alternate screen) with the keyboard-protocol state tracked by
 //! [`crate::daemon::query::TerminalScanner`] (kitty flags, modifyOtherKeys).
 
-use serde::Serialize;
+use agent_terminal_core::keys::KeyboardModes;
+use agent_terminal_core::mouse::{MouseEncoding, MouseMode};
 
 use crate::daemon::query::KeyboardState;
 use crate::daemon::terminal::TerminalEmulator;
 
-/// Mouse reporting mode requested by the program.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseMode {
-    #[default]
-    None,
-    Press,
-    PressRelease,
-    ButtonMotion,
-    AnyMotion,
-}
-
-/// Mouse report encoding requested by the program.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseEncoding {
-    #[default]
-    Default,
-    Utf8,
-    Sgr,
-}
-
 /// Snapshot of the program's current terminal input modes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TerminalModes {
     pub application_cursor: bool,
     pub application_keypad: bool,
@@ -69,8 +48,17 @@ impl TerminalModes {
         }
     }
 
+    /// The modes key encoding depends on.
+    pub fn keyboard(&self) -> KeyboardModes {
+        KeyboardModes {
+            application_cursor: self.application_cursor,
+            application_keypad: self.application_keypad,
+            kitty_flags: self.kitty_flags,
+            modify_other_keys: self.modify_other_keys,
+        }
+    }
+
     /// True when the program asked for any mouse reporting.
-    #[allow(dead_code)] // used by the click/scroll redesign (spec §3.6-3.7)
     pub fn mouse_enabled(&self) -> bool {
         self.mouse_mode != MouseMode::None
     }

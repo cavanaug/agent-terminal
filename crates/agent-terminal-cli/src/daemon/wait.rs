@@ -1,191 +1,360 @@
-//! Wait-for service.
+//! Waiting for screen conditions: `wait` and the observe flags of the input
+//! commands (`--until`, `--until-regex`, `--until-change`, `--settle`).
 //!
-//! Blocks until a text pattern (literal or regex) appears on a session's
-//! screen, or a timeout elapses. The sibling of
-//! [`crate::daemon::input::InputService`] and
-//! [`crate::daemon::snapshot::SnapshotService`]: a deep module over a narrow
-//! [`WaitFrameSource`] seam. Production uses [`SessionManager`]; tests use an
-//! in-memory fake that scripts the frame stream.
+//! [`wait_for`] is event-driven: it re-checks the screen on every change
+//! notification of the session's watch channel (plus a safety tick) and wakes
+//! exactly when a stability window would end. It runs over the narrow
+//! [`WaitSource`] seam: [`Session`] in production, a scripted fake in tests.
 //!
-//! The pattern-matching rules live in the pure [`Matcher`] type, which is
-//! tested synchronously without any session or clock. `wait_for` owns the
-//! orchestration: resolve, compile the matcher, then poll the frame stream
-//! until it matches or the timeout fires.
+//! Exited sessions (spec §1.2): the status is read before the screen, so once
+//! it says "exited" the screen is final. An unmet text/regex/change condition
+//! then fails with [`Unmet::Exited`] instead of waiting for the timeout.
 
-use std::future::Future;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
+use agent_terminal_core::protocol::{Observe, WaitCondition};
 use tokio::sync::watch;
 
-use crate::daemon::session::{next_change, SessionId, SessionManager, SessionStatus};
-
-/// Default wait timeout when the caller doesn't specify one.
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+use crate::daemon::session::{Session, SessionStatus, SAFETY_TICK};
 
 /// Compiled-regex size limit, to bound compilation cost.
 const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 
-/// The session-layer capabilities wait-for needs: resolve a session, read
-/// the current screen, subscribe to change notifications, and check whether
-/// the process is still running.
-pub trait WaitFrameSource: Send + Sync {
-    fn resolve_session(
-        &self,
-        requested: Option<&str>,
-    ) -> impl Future<Output = Result<SessionId, ApiError>> + Send;
-
-    /// The current screen as text.
-    fn screen_text(
-        &self,
-        session_id: &SessionId,
-    ) -> impl Future<Output = Result<String, ApiError>> + Send;
-
-    /// Change-generation receiver for the session.
-    fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError>;
-
-    /// Current lifecycle status of the session.
-    fn status(&self, session_id: &SessionId) -> Result<SessionStatus, ApiError>;
+/// What [`wait_for`] needs from a session.
+pub trait WaitSource {
+    /// Change-generation receiver.
+    fn subscribe(&self) -> watch::Receiver<u64>;
+    /// Lifecycle status.
+    fn status(&self) -> SessionStatus;
+    /// Current screen hash and, when `with_text`, the screen text.
+    fn hash_and_text(&self, with_text: bool) -> (String, Option<String>);
+    /// When the terminal state last changed.
+    fn last_change_at(&self) -> Instant;
 }
 
-impl WaitFrameSource for SessionManager {
-    async fn resolve_session(&self, requested: Option<&str>) -> Result<SessionId, ApiError> {
-        self.resolve_id(requested)
+impl WaitSource for Session {
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        Session::subscribe(self)
     }
 
-    async fn screen_text(&self, session_id: &SessionId) -> Result<String, ApiError> {
-        Ok(self.get(session_id)?.with_screen(|t| t.get_text()))
+    fn status(&self) -> SessionStatus {
+        Session::status(self)
     }
 
-    fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
-        SessionManager::subscribe(self, session_id)
+    fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
+        Session::hash_and_text(self, with_text)
     }
 
-    fn status(&self, session_id: &SessionId) -> Result<SessionStatus, ApiError> {
-        SessionManager::status(self, session_id)
+    fn last_change_at(&self) -> Instant {
+        Session::last_change_at(self)
     }
 }
 
-/// How a wait pattern is matched against screen text. Pure and synchronously
-/// testable — no session, no clock.
-#[derive(Debug)]
-enum Matcher {
+/// How a text pattern is matched against screen text.
+#[derive(Debug, Clone)]
+pub enum Matcher {
     Literal(String),
     Regex(regex::Regex),
 }
 
 impl Matcher {
-    /// Build a matcher, compiling the regex when `use_regex` is set.
-    ///
-    /// Returns the "Invalid regex pattern" error when compilation fails.
-    fn build(pattern: &str, use_regex: bool) -> Result<Self, ApiError> {
-        if use_regex {
-            let re = regex::RegexBuilder::new(pattern)
-                .size_limit(REGEX_SIZE_LIMIT_BYTES)
-                .build()
-                .map_err(|e| {
-                    ApiError::invalid_input_with_suggestion(
-                        format!("Invalid regex pattern: {}", e),
-                        "Check your regex syntax. Common issues: unescaped special chars, unbalanced parentheses, or pattern too complex.",
-                    )
-                })?;
-            Ok(Matcher::Regex(re))
-        } else {
-            Ok(Matcher::Literal(pattern.to_string()))
+    /// A literal matcher, or a compiled regex (`INVALID_INPUT` if it does
+    /// not compile).
+    pub fn build(pattern: &str, use_regex: bool) -> Result<Self, ApiError> {
+        if !use_regex {
+            return Ok(Matcher::Literal(pattern.to_string()));
         }
+        regex::RegexBuilder::new(pattern)
+            .size_limit(REGEX_SIZE_LIMIT_BYTES)
+            .build()
+            .map(Matcher::Regex)
+            .map_err(|e| {
+                ApiError::invalid_input_with_suggestion(
+                    format!("Invalid regex pattern: {e}"),
+                    "Check the regex syntax (Rust regex); use plain TEXT for a literal match",
+                )
+            })
     }
 
-    /// Return the matched substring if the pattern is present in `text`.
-    fn find(&self, text: &str) -> Option<String> {
+    /// The matched substring, if the pattern is present in `text`.
+    pub fn find(&self, text: &str) -> Option<String> {
         match self {
-            Matcher::Literal(needle) => {
-                if text.contains(needle) {
-                    Some(needle.clone())
-                } else {
-                    None
-                }
-            }
+            Matcher::Literal(needle) => text.contains(needle.as_str()).then(|| needle.clone()),
             Matcher::Regex(re) => re.find(text).map(|m| m.as_str().to_string()),
         }
     }
+
+    fn describe(&self) -> String {
+        match self {
+            Matcher::Literal(needle) => format!("'{needle}'"),
+            Matcher::Regex(re) => format!("regex /{}/", re.as_str()),
+        }
+    }
 }
 
-/// Outcome of a successful [`WaitService::wait_for`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WaitOutcome {
-    /// The text that satisfied the pattern.
-    pub matched_text: String,
-    /// Time from the start of the wait until the match, in milliseconds.
-    pub elapsed_ms: u64,
+/// The condition to satisfy first.
+#[derive(Debug, Clone)]
+pub enum Primary {
+    /// Text present (or, with `gone`, absent).
+    Text { matcher: Matcher, gone: bool },
+    /// Screen hash differs from `baseline`.
+    Change { baseline: String },
+    /// The process has exited.
+    Exit,
 }
 
-/// Waits for screen text to match a pattern, polling a frame stream.
-pub struct WaitService<'a, S> {
-    sessions: &'a S,
+impl Primary {
+    fn describe(&self) -> String {
+        match self {
+            Primary::Text { matcher, gone } => format!(
+                "{} to {}",
+                matcher.describe(),
+                if *gone { "disappear" } else { "appear" }
+            ),
+            Primary::Change { .. } => "the screen to change".to_string(),
+            Primary::Exit => "the process to exit".to_string(),
+        }
+    }
 }
 
-impl<'a, S> WaitService<'a, S>
-where
-    S: WaitFrameSource,
-{
-    pub fn new(sessions: &'a S) -> Self {
-        Self { sessions }
+/// A full wait: an optional primary condition, then an optional stability
+/// window.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub primary: Option<Primary>,
+    /// Screen unchanged for this long (after the primary condition).
+    pub stable: Option<Duration>,
+    /// Quiet time is never counted from before this instant (send time for
+    /// `--settle`).
+    pub quiet_floor: Option<Instant>,
+}
+
+impl Plan {
+    /// What is being waited for, for messages.
+    pub fn describe(&self, primary_met: bool) -> String {
+        match (&self.primary, self.stable) {
+            (Some(p), _) if !primary_met => p.describe(),
+            (_, Some(d)) => format!("the screen to be stable for {} ms", d.as_millis()),
+            (Some(p), None) => p.describe(),
+            (None, None) => "nothing".to_string(),
+        }
     }
 
-    /// Wait until `pattern` appears on the session's screen, or time out.
-    ///
-    /// `pattern` is matched literally unless `regex` is `Some(true)`. The
-    /// screen is re-checked on every change notification (plus a safety
-    /// tick). If the process has exited (or exits while waiting) the final
-    /// screen is checked once and an unmet wait fails with `SESSION_EXITED`.
-    /// A timeout fails with `TIMEOUT`.
-    pub async fn wait_for(
-        &self,
-        session: Option<&str>,
-        pattern: &str,
-        timeout_ms: Option<u64>,
-        regex: Option<bool>,
-    ) -> Result<WaitOutcome, ApiError> {
-        let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-        let matcher = Matcher::build(pattern, regex.unwrap_or(false))?;
+    /// The plan for `wait`. `last_input_hash` / `current_hash` give the
+    /// default `--change` baseline.
+    pub fn for_wait(
+        condition: &WaitCondition,
+        last_input_hash: impl FnOnce() -> Option<String>,
+        current_hash: impl FnOnce() -> String,
+    ) -> Result<Self, ApiError> {
+        condition.validate()?;
+        let primary = if let Some(text) = &condition.text {
+            Some(Primary::Text {
+                matcher: Matcher::build(text, false)?,
+                gone: condition.gone,
+            })
+        } else if let Some(re) = &condition.regex {
+            Some(Primary::Text {
+                matcher: Matcher::build(re, true)?,
+                gone: condition.gone,
+            })
+        } else if condition.change {
+            let baseline = match &condition.change_from {
+                Some(hash) => hash.to_ascii_lowercase(),
+                None => last_input_hash().unwrap_or_else(current_hash),
+            };
+            Some(Primary::Change { baseline })
+        } else if condition.exit {
+            Some(Primary::Exit)
+        } else {
+            None
+        };
+        Ok(Self {
+            primary,
+            stable: condition.stable_ms.map(Duration::from_millis),
+            quiet_floor: None,
+        })
+    }
+}
 
-        let session_id = self.sessions.resolve_session(session).await?;
-        let mut changes = self.sessions.subscribe(&session_id)?;
+/// An observe plan whose `--until-change` baseline is only known once the
+/// input has been written. Built (and validated) before sending, so a bad
+/// regex never sends input.
+#[derive(Debug, Clone)]
+pub struct ObservePlan {
+    matcher: Option<Matcher>,
+    until_change: bool,
+    settle: Option<Duration>,
+}
 
-        let start = Instant::now();
-        let deadline = start + timeout;
+impl ObservePlan {
+    pub fn new(observe: &Observe) -> Result<Self, ApiError> {
+        observe.validate()?;
+        let matcher = match (&observe.until, &observe.until_regex) {
+            (Some(text), _) => Some(Matcher::build(text, false)?),
+            (None, Some(re)) => Some(Matcher::build(re, true)?),
+            (None, None) => None,
+        };
+        Ok(Self {
+            matcher,
+            until_change: observe.until_change,
+            settle: observe.settle_ms.map(Duration::from_millis),
+        })
+    }
 
-        loop {
-            changes.borrow_and_update();
-            // Read status before the frame so an exit is never missed: if the
-            // status says exited, the frame read after it is final.
-            let status = self.sessions.status(&session_id)?;
-            let text = self.sessions.screen_text(&session_id).await?;
+    /// The plan, given the pre-input hash and when the input was sent.
+    pub fn after_input(self, pre_hash: String, sent_at: Instant) -> Plan {
+        let primary = match (self.matcher, self.until_change) {
+            (Some(matcher), _) => Some(Primary::Text {
+                matcher,
+                gone: false,
+            }),
+            (None, true) => Some(Primary::Change { baseline: pre_hash }),
+            (None, false) => None,
+        };
+        Plan {
+            primary,
+            stable: self.settle,
+            quiet_floor: Some(sent_at),
+        }
+    }
+}
 
-            if let Some(matched_text) = matcher.find(&text) {
-                return Ok(WaitOutcome {
-                    matched_text,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                });
+/// A satisfied wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub matched: Option<String>,
+    pub hash: String,
+    /// Status when the wait ended.
+    pub status: SessionStatus,
+}
+
+/// Why a wait failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unmet {
+    /// The deadline passed.
+    Timeout { primary_met: bool },
+    /// The process exited and the condition can no longer be met.
+    Exited(SessionStatus),
+}
+
+impl Unmet {
+    /// The error to report. `input_sent` marks waits that follow an input
+    /// command: the message then says the input was delivered.
+    pub fn into_error(
+        self,
+        plan: &Plan,
+        session: &str,
+        elapsed: Duration,
+        input_sent: bool,
+    ) -> ApiError {
+        let prefix = if input_sent {
+            "input was sent, but "
+        } else {
+            ""
+        };
+        match self {
+            Unmet::Timeout { primary_met } => {
+                let message = format!(
+                    "{prefix}timed out after {} ms waiting for {}",
+                    elapsed.as_millis(),
+                    plan.describe(primary_met)
+                );
+                ApiError::timeout(
+                    capitalize(&message),
+                    "Raise -t/--timeout, or look at the screen with 'agent-terminal snapshot'",
+                )
             }
+            Unmet::Exited(status) => ApiError::session_exited(
+                session,
+                format!(
+                    "{}; {prefix}{} can no longer happen",
+                    status.describe(),
+                    plan.describe(false)
+                ),
+            ),
+        }
+    }
+}
 
-            if !status.is_running() {
-                return Err(ApiError::session_exited(
-                    session.unwrap_or("default"),
-                    format!("{}; '{}' never appeared", status.describe(), pattern),
-                ));
-            }
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
 
-            if !next_change(&mut changes, deadline).await {
-                return Err(ApiError::timeout(
-                    format!(
-                        "Timeout waiting for '{}' after {}ms",
-                        pattern,
-                        start.elapsed().as_millis()
-                    ),
-                    "The pattern was not found within the timeout. Try increasing --timeout or check if the expected text actually appears.",
-                ));
+/// Wait until `plan` is satisfied or `deadline` passes.
+pub async fn wait_for<S: WaitSource + ?Sized>(
+    source: &S,
+    plan: &Plan,
+    deadline: Instant,
+) -> Result<Outcome, Unmet> {
+    let mut changes = source.subscribe();
+    let with_text = matches!(plan.primary, Some(Primary::Text { .. }));
+    let mut primary_met = plan.primary.is_none();
+    let mut matched = None;
+    let mut quiet_since = match plan.quiet_floor {
+        Some(floor) => floor.max(source.last_change_at()),
+        None => source.last_change_at(),
+    };
+    let mut last_hash: Option<String> = None;
+
+    loop {
+        changes.borrow_and_update();
+        // Status before screen: "exited" means the screen read next is final.
+        let status = source.status();
+        let (hash, text) = source.hash_and_text(with_text && !primary_met);
+        let now = Instant::now();
+        if last_hash.as_ref().is_some_and(|h| *h != hash) {
+            quiet_since = now;
+        }
+        last_hash = Some(hash.clone());
+
+        if !primary_met {
+            primary_met = match plan.primary.as_ref() {
+                Some(Primary::Text { matcher, gone }) => {
+                    let found = matcher.find(text.as_deref().unwrap_or_default());
+                    let met = found.is_some() != *gone;
+                    if met {
+                        matched = found;
+                    }
+                    met
+                }
+                Some(Primary::Change { baseline }) => hash != *baseline,
+                Some(Primary::Exit) => !status.is_running(),
+                None => true,
+            };
+        }
+
+        let mut wake = (now + SAFETY_TICK).min(deadline);
+        if primary_met {
+            let stable_due = plan.stable.map(|d| quiet_since + d);
+            match stable_due {
+                // An exited screen never changes again: it is stable.
+                Some(due) if due > now && status.is_running() => wake = wake.min(due),
+                _ => {
+                    return Ok(Outcome {
+                        matched,
+                        hash,
+                        status,
+                    })
+                }
             }
+        } else if !status.is_running() {
+            return Err(Unmet::Exited(status));
+        }
+
+        if now >= deadline {
+            return Err(Unmet::Timeout { primary_met });
+        }
+        let pause = wake.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(pause, changes.changed()).await {
+            Ok(Ok(())) | Err(_) => {}
+            // Sender gone: nothing will change any more; just tick.
+            Ok(Err(_)) => tokio::time::sleep(pause).await,
         }
     }
 }
@@ -195,207 +364,288 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    use agent_terminal_core::error::ErrorCode;
+
     use super::*;
 
-    // ---- Matcher: pure, synchronous unit tests ----
-
     #[test]
-    fn matcher_literal_hits_when_substring_present() {
-        let m = Matcher::build("Ready", false).expect("build");
-        assert_eq!(m.find("System Ready now"), Some("Ready".to_string()));
-    }
-
-    #[test]
-    fn matcher_literal_misses_when_absent() {
-        let m = Matcher::build("Ready", false).expect("build");
-        assert_eq!(m.find("still booting"), None);
-    }
-
-    #[test]
-    fn matcher_regex_returns_matched_substring() {
-        let m = Matcher::build("error|warning", true).expect("build");
-        assert_eq!(m.find("got a warning here"), Some("warning".to_string()));
-    }
-
-    #[test]
-    fn matcher_regex_misses_when_no_match() {
-        let m = Matcher::build("^DONE$", true).expect("build");
-        assert_eq!(m.find("not done yet"), None);
-    }
-
-    #[test]
-    fn matcher_invalid_regex_is_an_error() {
-        let err = Matcher::build("(unclosed", true).expect_err("invalid regex must error");
-        assert!(err.message.contains("Invalid regex pattern"));
-    }
-
-    #[test]
-    fn matcher_literal_does_not_treat_pattern_as_regex() {
-        // Regex-special chars are literal when use_regex is false.
-        let m = Matcher::build("a.c", false).expect("build");
+    fn matcher_literal_and_regex() {
+        let m = Matcher::build("a.c", false).unwrap();
         assert_eq!(m.find("abc"), None);
         assert_eq!(m.find("xa.cy"), Some("a.c".to_string()));
+        let re = Matcher::build("error|warning", true).unwrap();
+        assert_eq!(re.find("a warning"), Some("warning".to_string()));
+        assert_eq!(re.find("clean"), None);
+        let err = Matcher::build("(unclosed", true).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
     }
 
-    // ---- WaitService: interface tests over a fake frame stream ----
-
-    /// Frame stream fake: yields scripted screen texts, then repeats the
-    /// last. Signals a change whenever more scripted frames remain.
-    struct FakeFrames {
-        id: SessionId,
-        frames: Mutex<VecDeque<String>>,
-        last: Mutex<String>,
+    /// Scripted screen: each read pops the next frame (then repeats the last)
+    /// and signals a change while frames remain.
+    struct Fake {
+        frames: Mutex<VecDeque<(&'static str, &'static str)>>,
+        last: Mutex<(&'static str, &'static str)>,
         changes: watch::Sender<u64>,
         status: Mutex<SessionStatus>,
+        exit_after_frames: bool,
+        last_change: Instant,
     }
 
-    impl FakeFrames {
-        fn new(frames: &[&str]) -> Self {
+    impl Fake {
+        /// Frames are `(hash, text)`.
+        fn new(frames: &[(&'static str, &'static str)]) -> Self {
             Self {
-                id: SessionId::from("session-1"),
-                frames: Mutex::new(frames.iter().map(|s| s.to_string()).collect()),
-                last: Mutex::new(String::new()),
+                frames: Mutex::new(frames.iter().copied().collect()),
+                last: Mutex::new(("0", "")),
                 changes: watch::channel(0).0,
                 status: Mutex::new(SessionStatus::Running),
+                exit_after_frames: false,
+                last_change: Instant::now(),
             }
         }
 
-        fn exited(self) -> Self {
-            *self.status.lock().unwrap() = SessionStatus::Exited {
-                code: Some(0),
+        fn exited() -> SessionStatus {
+            SessionStatus::Exited {
+                code: Some(3),
                 signal: None,
                 at: chrono::Utc::now(),
-            };
+            }
+        }
+
+        fn exit_now(self) -> Self {
+            *self.status.lock().unwrap() = Self::exited();
             self
         }
 
-        fn next_text(&self) -> String {
-            let mut q = self.frames.lock().expect("frames lock");
-            let text = if let Some(text) = q.pop_front() {
-                *self.last.lock().expect("last lock") = text.clone();
-                text
+        fn exit_when_done(mut self) -> Self {
+            self.exit_after_frames = true;
+            self
+        }
+    }
+
+    impl WaitSource for Fake {
+        fn subscribe(&self) -> watch::Receiver<u64> {
+            self.changes.subscribe()
+        }
+
+        fn status(&self) -> SessionStatus {
+            self.status.lock().unwrap().clone()
+        }
+
+        fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
+            let mut q = self.frames.lock().unwrap();
+            if let Some(frame) = q.pop_front() {
+                *self.last.lock().unwrap() = frame;
+            }
+            if q.is_empty() {
+                if self.exit_after_frames {
+                    *self.status.lock().unwrap() = Self::exited();
+                }
             } else {
-                self.last.lock().expect("last lock").clone()
-            };
-            if !q.is_empty() {
                 self.changes.send_modify(|g| *g += 1);
             }
-            text
+            let (hash, text) = *self.last.lock().unwrap();
+            (hash.to_string(), with_text.then(|| text.to_string()))
+        }
+
+        fn last_change_at(&self) -> Instant {
+            self.last_change
         }
     }
 
-    impl WaitFrameSource for FakeFrames {
-        async fn resolve_session(&self, _requested: Option<&str>) -> Result<SessionId, ApiError> {
-            Ok(self.id.clone())
-        }
-
-        async fn screen_text(&self, _session_id: &SessionId) -> Result<String, ApiError> {
-            Ok(self.next_text())
-        }
-
-        fn subscribe(&self, _session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
-            Ok(self.changes.subscribe())
-        }
-
-        fn status(&self, _session_id: &SessionId) -> Result<SessionStatus, ApiError> {
-            Ok(self.status.lock().unwrap().clone())
+    fn text(t: &str, gone: bool) -> Plan {
+        Plan {
+            primary: Some(Primary::Text {
+                matcher: Matcher::build(t, false).unwrap(),
+                gone,
+            }),
+            ..Plan::default()
         }
     }
 
-    #[tokio::test]
-    async fn wait_for_returns_match_on_a_later_frame() {
-        // Pattern appears only on the third frame.
-        let frames = FakeFrames::new(&["booting", "starting", "Ready to go"]);
-        let service = WaitService::new(&frames);
-
-        let outcome = service
-            .wait_for(Some("shell"), "Ready", Some(2000), Some(false))
-            .await
-            .expect("should match before timeout");
-
-        assert_eq!(outcome.matched_text, "Ready");
+    fn soon(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
     }
 
     #[tokio::test]
-    async fn wait_for_matches_regex() {
-        let frames = FakeFrames::new(&["clean", "a warning appeared"]);
-        let service = WaitService::new(&frames);
-
-        let outcome = service
-            .wait_for(Some("shell"), "error|warning", Some(2000), Some(true))
-            .await
-            .expect("regex should match");
-
-        assert_eq!(outcome.matched_text, "warning");
-    }
-
-    #[tokio::test]
-    async fn wait_for_times_out_when_no_frame_matches() {
-        // No frame ever contains the pattern; tiny timeout keeps the test fast.
-        let frames = FakeFrames::new(&["idle", "idle"]);
-        let service = WaitService::new(&frames);
-
-        let err = service
-            .wait_for(Some("shell"), "NEVER", Some(50), Some(false))
-            .await
-            .expect_err("should time out");
-
-        assert!(err.message.contains("Timeout waiting for"));
-        assert_eq!(err.code, agent_terminal_core::error::ErrorCode::Timeout);
-    }
-
-    #[tokio::test]
-    async fn wait_for_is_woken_by_changes_not_polling() {
-        // Five frames; each read signals the next. Event-driven waiting must
-        // reach the last frame long before five safety ticks (1.25 s).
-        let frames = FakeFrames::new(&["a", "b", "c", "d", "Ready"]);
-        let service = WaitService::new(&frames);
+    async fn text_matches_on_a_later_frame_event_driven() {
+        let fake = Fake::new(&[("1", "a"), ("2", "b"), ("3", "c"), ("4", "Ready")]);
         let start = Instant::now();
-        service
-            .wait_for(Some("shell"), "Ready", Some(5000), Some(false))
+        let out = wait_for(&fake, &text("Ready", false), soon(5000))
             .await
-            .expect("match");
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "{:?}",
-            start.elapsed()
-        );
-    }
-
-    #[tokio::test]
-    async fn wait_for_on_exited_session_checks_final_screen_once() {
-        let frames = FakeFrames::new(&["bye"]).exited();
-        let service = WaitService::new(&frames);
-        let outcome = service
-            .wait_for(Some("shell"), "bye", Some(5000), Some(false))
-            .await
-            .expect("final screen matches");
-        assert_eq!(outcome.matched_text, "bye");
-
-        let frames = FakeFrames::new(&["bye"]).exited();
-        let service = WaitService::new(&frames);
-        let start = Instant::now();
-        let err = service
-            .wait_for(Some("shell"), "NEVER", Some(5000), Some(false))
-            .await
-            .expect_err("unmet wait on exited session");
-        assert_eq!(
-            err.code,
-            agent_terminal_core::error::ErrorCode::SessionExited
-        );
+            .unwrap();
+        assert_eq!(out.matched.as_deref(), Some("Ready"));
+        assert_eq!(out.hash, "4");
         assert!(start.elapsed() < Duration::from_millis(200));
     }
 
     #[tokio::test]
-    async fn wait_for_rejects_invalid_regex_before_polling() {
-        let frames = FakeFrames::new(&["anything"]);
-        let service = WaitService::new(&frames);
-
-        let err = service
-            .wait_for(Some("shell"), "(unclosed", Some(2000), Some(true))
+    async fn gone_waits_for_absence() {
+        let fake = Fake::new(&[("1", "Loading"), ("2", "Loading"), ("3", "Done")]);
+        let out = wait_for(&fake, &text("Loading", true), soon(2000))
             .await
-            .expect_err("invalid regex must error");
+            .unwrap();
+        assert_eq!(out.hash, "3");
+        assert_eq!(out.matched, None);
+    }
 
-        assert!(err.message.contains("Invalid regex pattern"));
+    #[tokio::test]
+    async fn timeout_reports_which_phase() {
+        let fake = Fake::new(&[("1", "idle")]);
+        let err = wait_for(&fake, &text("NEVER", false), soon(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Unmet::Timeout { primary_met: false });
+    }
+
+    #[tokio::test]
+    async fn change_detects_a_different_hash() {
+        let fake = Fake::new(&[("aaa", ""), ("aaa", ""), ("bbb", "")]);
+        let plan = Plan {
+            primary: Some(Primary::Change {
+                baseline: "aaa".into(),
+            }),
+            ..Plan::default()
+        };
+        assert_eq!(
+            wait_for(&fake, &plan, soon(2000)).await.unwrap().hash,
+            "bbb"
+        );
+    }
+
+    #[tokio::test]
+    async fn stable_alone_waits_for_quiet() {
+        let fake = Fake::new(&[("1", "")]);
+        let plan = Plan {
+            stable: Some(Duration::from_millis(80)),
+            quiet_floor: Some(Instant::now()),
+            ..Plan::default()
+        };
+        let start = Instant::now();
+        wait_for(&fake, &plan, soon(2000)).await.unwrap();
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(80), "{took:?}");
+        assert!(
+            took < Duration::from_millis(250),
+            "woken at the window end, not the tick: {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stable_on_a_perpetually_changing_screen_times_out() {
+        let frames: Vec<(&'static str, &'static str)> = ["1", "2", "3", "4", "5", "6", "7", "8"]
+            .iter()
+            .map(|h| (*h, ""))
+            .collect();
+        let fake = Fake::new(&frames);
+        // Keep changing for the whole budget: re-signal on a timer.
+        let ticker = fake.changes.clone();
+        let task = tokio::spawn(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticker.send_modify(|g| *g += 1);
+            }
+        });
+        let plan = Plan {
+            stable: Some(Duration::from_millis(500)),
+            ..Plan::default()
+        };
+        // The fake's last change is "now", so 500 ms of quiet cannot happen
+        // within a 100 ms budget.
+        let err = wait_for(&fake, &plan, soon(100)).await.unwrap_err();
+        assert_eq!(err, Unmet::Timeout { primary_met: true });
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn exited_session_checks_the_final_screen_once() {
+        let fake = Fake::new(&[("1", "bye")]).exit_now();
+        let out = wait_for(&fake, &text("bye", false), soon(5000))
+            .await
+            .unwrap();
+        assert_eq!(out.matched.as_deref(), Some("bye"));
+
+        let fake = Fake::new(&[("1", "bye")]).exit_now();
+        let start = Instant::now();
+        let err = wait_for(&fake, &text("NEVER", false), soon(5000))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Unmet::Exited(_)));
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn exit_returns_the_status_and_stable_is_immediate_after_exit() {
+        let fake = Fake::new(&[("1", ""), ("2", "")]).exit_when_done();
+        let plan = Plan {
+            primary: Some(Primary::Exit),
+            stable: Some(Duration::from_secs(10)),
+            ..Plan::default()
+        };
+        let out = wait_for(&fake, &plan, soon(2000)).await.unwrap();
+        assert!(!out.status.is_running());
+    }
+
+    #[test]
+    fn wait_plan_change_baseline_precedence() {
+        let change = WaitCondition {
+            change: true,
+            ..WaitCondition::default()
+        };
+        let baseline = |plan: Plan| match plan.primary {
+            Some(Primary::Change { baseline }) => baseline,
+            other => panic!("{other:?}"),
+        };
+        let p = Plan::for_wait(&change, || Some("input".into()), || "now".into()).unwrap();
+        assert_eq!(baseline(p), "input");
+        let p = Plan::for_wait(&change, || None, || "now".into()).unwrap();
+        assert_eq!(baseline(p), "now");
+        let explicit = WaitCondition {
+            change_from: Some("0123456789ABCDEF".into()),
+            ..change
+        };
+        let p = Plan::for_wait(&explicit, || Some("input".into()), || "now".into()).unwrap();
+        assert_eq!(baseline(p), "0123456789abcdef");
+    }
+
+    #[test]
+    fn observe_plan_rejects_bad_regex_before_sending() {
+        let observe = Observe {
+            until_regex: Some("(".into()),
+            ..Observe::default()
+        };
+        assert!(ObservePlan::new(&observe).is_err());
+        let observe = Observe {
+            until_change: true,
+            settle_ms: Some(10),
+            ..Observe::default()
+        };
+        let plan = ObservePlan::new(&observe)
+            .unwrap()
+            .after_input("pre".into(), Instant::now());
+        assert!(
+            matches!(plan.primary, Some(Primary::Change { ref baseline }) if baseline == "pre")
+        );
+        assert_eq!(plan.stable, Some(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn timeout_message_says_the_input_was_sent() {
+        let plan = text("hi", false);
+        let err = Unmet::Timeout { primary_met: false }.into_error(
+            &plan,
+            "s",
+            Duration::from_millis(10),
+            true,
+        );
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(
+            err.message.starts_with("Input was sent, but timed out"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("'hi' to appear"));
+        let err = Unmet::Exited(Fake::exited()).into_error(&plan, "s", Duration::ZERO, false);
+        assert_eq!(err.code, ErrorCode::SessionExited);
     }
 }

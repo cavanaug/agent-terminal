@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::{ApiError, ErrorCode};
 use agent_terminal_core::protocol::{
-    Command, Request, Response, ResponseData, SessionStatusKind, PROTOCOL_VERSION,
+    Command, Observe, Request, Response, ResponseData, SendPayload, SessionStatusKind,
+    DEFAULT_TIMEOUT_MS, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -31,8 +32,9 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Slack added to a command's own timeout for the round trip.
 const REQUEST_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 
-/// Default `wait-for` timeout applied by the daemon when none is given.
-const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// Budget for the input write itself before observing starts (the daemon
+/// gives up on a write the program does not read after 5 s).
+const WRITE_BUDGET: Duration = Duration::from_secs(5);
 
 /// How long to wait for an outdated daemon to go away after `Shutdown`.
 const OLD_DAEMON_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,17 +44,44 @@ pub type DaemonStarter =
     dyn Fn(&RuntimePaths) -> std::io::Result<std::process::Child> + Send + Sync;
 
 /// How long the client should wait for the daemon to answer `command`:
-/// the command's own timeout plus 5 s for blocking commands, 15 s otherwise.
+/// the command's own timeout plus 5 s for `wait`; for input commands the
+/// observe timeout (when observing) plus the write budget and every
+/// `--delay`; 15 s for everything else.
 pub fn request_timeout(command: &Command) -> Duration {
     let ms = Duration::from_millis;
+    let input = |observe: &Observe, delay: Duration| {
+        let base = if observe.waits() {
+            ms(observe.timeout_ms()) + REQUEST_TIMEOUT_SLACK + WRITE_BUDGET
+        } else {
+            DEFAULT_REQUEST_TIMEOUT
+        };
+        base + delay
+    };
     match command {
-        Command::WaitFor { timeout_ms, .. } => {
-            ms(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)) + REQUEST_TIMEOUT_SLACK
+        Command::Wait { timeout_ms, .. } => {
+            ms(timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)) + REQUEST_TIMEOUT_SLACK
         }
-        Command::Key { key, delay_ms, .. } if *delay_ms > 0 => {
-            let keys = key.split_whitespace().count().max(1) as u64;
-            DEFAULT_REQUEST_TIMEOUT + ms(u64::from(*delay_ms) * keys)
+        Command::Send {
+            payload,
+            delay_ms,
+            observe,
+            ..
+        } => {
+            let steps = match payload {
+                SendPayload::Notation { text } => text.chars().count(),
+                SendPayload::Text { .. } => 0,
+                SendPayload::Keys { keys, repeat } => {
+                    keys.iter()
+                        .map(|k| k.split_whitespace().count())
+                        .sum::<usize>()
+                        * *repeat as usize
+                }
+            };
+            input(observe, ms(u64::from(*delay_ms) * steps as u64))
         }
+        Command::Click { observe, .. }
+        | Command::Scroll { observe, .. }
+        | Command::Resize { observe, .. } => input(observe, Duration::ZERO),
         _ => DEFAULT_REQUEST_TIMEOUT,
     }
 }
@@ -389,6 +418,7 @@ mod tests {
     use super::*;
     use crate::daemon::paths::DirOrigin;
     use crate::daemon::server::DaemonServer;
+    use agent_terminal_core::protocol::WaitCondition;
     use std::sync::{Arc, Mutex};
     use tokio::net::UnixListener;
 
@@ -411,20 +441,46 @@ mod tests {
             }),
             s(15)
         );
-        let wait = |t| Command::WaitFor {
-            pattern: "x".into(),
-            timeout_ms: t,
-            regex: None,
+        let wait = |t| Command::Wait {
             session: None,
+            condition: WaitCondition {
+                text: Some("x".into()),
+                ..WaitCondition::default()
+            },
+            timeout_ms: t,
+            snapshot: None,
         };
         assert_eq!(request_timeout(&wait(Some(120_000))), s(125));
+        assert_eq!(request_timeout(&wait(Some(35_000))), s(40));
         assert_eq!(request_timeout(&wait(None)), s(35));
-        let key = Command::Key {
-            key: "a b c".into(),
-            delay_ms: 2000,
+        let press = |delay_ms, observe| Command::Send {
             session: None,
+            payload: SendPayload::Keys {
+                keys: vec!["a b".into(), "c".into()],
+                repeat: 2,
+            },
+            delay_ms,
+            observe,
         };
-        assert_eq!(request_timeout(&key), s(21));
+        assert_eq!(request_timeout(&press(1000, Observe::default())), s(21));
+        let until = Observe {
+            until: Some("x".into()),
+            timeout_ms: Some(60_000),
+            ..Observe::default()
+        };
+        assert_eq!(request_timeout(&press(0, until.clone())), s(70));
+        let settle = Observe {
+            settle_ms: Some(100),
+            ..Observe::default()
+        };
+        assert_eq!(request_timeout(&press(0, settle)), s(40));
+        let resize = Command::Resize {
+            cols: 10,
+            rows: 10,
+            session: None,
+            observe: until,
+        };
+        assert_eq!(request_timeout(&resize), s(70));
     }
 
     #[tokio::test]

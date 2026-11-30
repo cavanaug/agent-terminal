@@ -10,7 +10,8 @@ use std::time::Duration;
 use agent_terminal_core::diff::{diff_screens, ScreenDiff};
 use agent_terminal_core::error::{ApiError, ErrorCode};
 use agent_terminal_core::protocol::{
-    Command, Request, ResponseData, SessionInfo, SessionStatusKind, SnapshotFormat, SnapshotReply,
+    Command, Observe, ObserveReply, Request, ResponseData, SendPayload, SessionInfo,
+    SessionStatusKind, SnapshotFormat, SnapshotReply,
 };
 use agent_terminal_core::snapshot::ScreenSnapshot;
 use chrono::{DateTime, Utc};
@@ -18,7 +19,7 @@ use clap::CommandFactory;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::args::{Cli, Commands, DiffArgs, DiffFormat, SnapshotArgs};
+use crate::args::{Cli, Commands, DiffArgs, DiffFormat, ObserveArgs, SnapshotArgs};
 use crate::daemon::caller;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::paths::RuntimePaths;
@@ -129,24 +130,52 @@ async fn run_with_daemon(
         Commands::Close(args) => Command::Close {
             session: args.name.clone().or(session),
         },
-        Commands::Type(args) => Command::Type {
-            text: args.text.join(" "),
+        Commands::Send(args) => send_command(
             session,
-        },
-        Commands::Press(args) => Command::Key {
-            key: args.keys.join(" "),
-            delay_ms: args.delay,
+            SendPayload::Notation {
+                text: args.input.concat(),
+            },
+            args.delay,
+            &args.observe,
+            mode,
+        )?,
+        Commands::Type(args) => send_command(
             session,
-        },
+            SendPayload::Text {
+                text: args.text.join(" "),
+                paste: args.paste,
+            },
+            0,
+            &args.observe,
+            mode,
+        )?,
+        Commands::Press(args) => send_command(
+            session,
+            SendPayload::Keys {
+                keys: args.keys.clone(),
+                repeat: args.repeat,
+            },
+            args.delay,
+            &args.observe,
+            mode,
+        )?,
         Commands::Click(args) => Command::Click {
-            row: args.row,
-            col: args.col,
             session,
+            target: args.target().map_err(|e| {
+                ApiError::invalid_input_with_suggestion(
+                    e,
+                    "e.g. 'click 5 10', 'click @e3' or 'click --text OK'",
+                )
+            })?,
+            button: args.button,
+            double: args.double,
+            observe: observe(&args.observe, mode)?,
         },
         Commands::Scroll(args) => Command::Scroll {
+            session,
             direction: args.direction,
             amount: args.amount,
-            session,
+            observe: observe(&args.observe, mode)?,
         },
         Commands::Resize(args) => {
             let (cols, rows) = args
@@ -156,14 +185,19 @@ async fn run_with_daemon(
                 cols,
                 rows,
                 session,
+                observe: observe(&args.observe, mode)?,
             }
         }
-        Commands::Wait(args) => Command::WaitFor {
-            pattern: args.pattern.clone(),
-            timeout_ms: Some(args.timeout),
-            regex: Some(args.regex),
-            session,
-        },
+        Commands::Wait(args) => {
+            let condition = args.condition();
+            condition.validate()?;
+            Command::Wait {
+                session,
+                condition,
+                timeout_ms: Some(args.timeout),
+                snapshot: args.snapshot.then_some(observe_snapshot_format(mode)),
+            }
+        }
         Commands::Snapshot(args) => snapshot_command(args, session, mode),
         Commands::Diff(args) => Command::Diff {
             session,
@@ -213,24 +247,75 @@ async fn run_with_daemon(
             };
             Ok(diff_success(&diff, args.format, mode))
         }
-        (
-            _,
-            ResponseData::WaitForResult {
-                found,
-                matched_text,
-                elapsed_ms,
-            },
-        ) => Ok(Success::quiet(json!({
-            "found": found,
-            "matched_text": matched_text,
-            "elapsed_ms": elapsed_ms,
-        }))),
+        (_, ResponseData::Observed(reply)) => observed_success(reply),
         (_, ResponseData::Ok { message }) => Ok(Success::quiet(json!({"message": message}))),
         (_, other) => Err(ApiError::internal(format!(
             "Unexpected daemon response: {}",
             to_json(&other, false)
         ))),
     }
+}
+
+/// `--snapshot` on input commands and `wait`: text, or JSON with `--json`.
+fn observe_snapshot_format(mode: OutputMode) -> SnapshotFormat {
+    if mode.json {
+        SnapshotFormat::Json
+    } else {
+        SnapshotFormat::Text
+    }
+}
+
+fn observe(args: &ObserveArgs, mode: OutputMode) -> Result<Observe, ApiError> {
+    let observe = args.to_observe(mode.json);
+    observe.validate()?;
+    Ok(observe)
+}
+
+/// `send` / `type` / `press`: unknown keys and bad limits fail here, before
+/// a daemon is contacted.
+fn send_command(
+    session: Option<String>,
+    payload: SendPayload,
+    delay_ms: u32,
+    args: &ObserveArgs,
+    mode: OutputMode,
+) -> Result<Command, ApiError> {
+    payload.check(delay_ms)?;
+    Ok(Command::Send {
+        session,
+        payload,
+        delay_ms,
+        observe: observe(args, mode)?,
+    })
+}
+
+/// Input commands and `wait`: quiet unless `--snapshot`; JSON data
+/// `{matched?, elapsed_ms, hash, exit_code?, signal?, snapshot?}`.
+pub fn observed_success(reply: ObserveReply) -> Result<Success, ApiError> {
+    let mut data = serde_json::Map::new();
+    if let Some(matched) = reply.matched {
+        data.insert("matched".into(), Value::String(matched));
+    }
+    data.insert("elapsed_ms".into(), json!(reply.elapsed_ms));
+    data.insert("hash".into(), Value::String(reply.hash));
+    if reply.exit_code.is_some() || reply.signal.is_some() {
+        data.insert("exit_code".into(), json!(reply.exit_code));
+    }
+    if let Some(signal) = reply.signal {
+        data.insert("signal".into(), Value::String(signal));
+    }
+    let mut stdout = String::new();
+    if let Some(snapshot) = reply.snapshot {
+        if let Some(content) = snapshot.content {
+            stdout = content;
+        }
+        if let Some(json_snapshot) = snapshot.snapshot {
+            let value = serde_json::to_value(&json_snapshot)
+                .map_err(|e| ApiError::internal(format!("Cannot encode snapshot: {e}")))?;
+            data.insert("snapshot".into(), value);
+        }
+    }
+    Ok(Success::with_stdout(Value::Object(data), stdout))
 }
 
 /// `snapshot` default format: json with `--json`, ansi on a TTY, else text.

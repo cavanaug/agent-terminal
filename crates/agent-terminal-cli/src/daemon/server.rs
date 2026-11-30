@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
-use agent_terminal_core::protocol::{Command, Request, Response, ResponseData, PROTOCOL_VERSION};
+use agent_terminal_core::protocol::{
+    Command, ObserveReply, Request, Response, ResponseData, DEFAULT_TIMEOUT_MS, PROTOCOL_VERSION,
+};
 use agent_terminal_core::snapshot::{TerminalSize, MAX_TERM_DIM};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -19,12 +21,11 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::daemon::input::InputService;
+use crate::daemon::input;
 use crate::daemon::paths::RuntimePaths;
 use crate::daemon::pty::TermSize;
 use crate::daemon::session::{SessionManager, SpawnOptions};
 use crate::daemon::snapshot::{self as snapshots, SnapshotRequest};
-use crate::daemon::wait::WaitService;
 
 /// Maximum number of concurrent client connections to prevent resource exhaustion.
 const MAX_CONNECTIONS: usize = 100;
@@ -528,36 +529,77 @@ async fn handle_request(
 
         Command::Close { session } => handle_close(&request.id, &sessions, session).await,
 
-        Command::Type { text, session } => handle_type(&request.id, &sessions, text, session).await,
-
-        Command::Key {
-            key,
-            delay_ms,
+        Command::Send {
             session,
-        } => handle_key(&request.id, &sessions, key, delay_ms, session).await,
+            payload,
+            delay_ms,
+            observe,
+        } => observed(
+            &request.id,
+            input::send(&sessions, session.as_deref(), &payload, delay_ms, &observe).await,
+        ),
 
-        Command::Click { row, col, session } => {
-            handle_click(&request.id, &sessions, row, col, session).await
-        }
+        Command::Click {
+            session,
+            target,
+            button,
+            double,
+            observe,
+        } => observed(
+            &request.id,
+            input::click(
+                &sessions,
+                session.as_deref(),
+                &target,
+                button,
+                double,
+                &observe,
+            )
+            .await,
+        ),
 
         Command::Scroll {
+            session,
             direction,
             amount,
-            session,
-        } => handle_scroll(&request.id, &sessions, direction, amount, session).await,
-
-        Command::WaitFor {
-            pattern,
-            timeout_ms,
-            regex,
-            session,
-        } => handle_wait_for(&request.id, &sessions, pattern, timeout_ms, regex, session).await,
+            observe,
+        } => observed(
+            &request.id,
+            input::scroll(&sessions, session.as_deref(), direction, amount, &observe).await,
+        ),
 
         Command::Resize {
             cols,
             rows,
             session,
-        } => handle_resize(&request.id, &sessions, cols, rows, session).await,
+            observe,
+        } => observed(
+            &request.id,
+            input::resize(
+                &sessions,
+                session.as_deref(),
+                TermSize { cols, rows },
+                &observe,
+            )
+            .await,
+        ),
+
+        Command::Wait {
+            session,
+            condition,
+            timeout_ms,
+            snapshot,
+        } => observed(
+            &request.id,
+            input::wait(
+                &sessions,
+                session.as_deref(),
+                &condition,
+                timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+                snapshot,
+            )
+            .await,
+        ),
 
         Command::Shutdown => handle_shutdown(&request.id, shutdown).await,
     }
@@ -766,147 +808,9 @@ async fn handle_close(
     }
 }
 
-/// Handle type command - send text to PTY.
-async fn handle_type(
-    request_id: &str,
-    sessions: &SessionManager,
-    text: String,
-    session: Option<String>,
-) -> Response {
-    match InputService::new(sessions)
-        .send_text(session.as_deref(), &text)
-        .await
-    {
-        Ok(sent) => Response::success(
-            request_id,
-            ResponseData::Ok {
-                message: format!("Typed {} characters", sent.char_count),
-            },
-        ),
-        Err(e) => Response::error(request_id, e),
-    }
-}
-
-/// Handle key command - send key, key combo, or key sequence to PTY.
-///
-/// Supports space-separated key sequences like "Ctrl+X m" for chords.
-/// If delay_ms > 0, waits that many milliseconds between each key in a sequence.
-async fn handle_key(
-    request_id: &str,
-    sessions: &SessionManager,
-    key: String,
-    delay_ms: u32,
-    session: Option<String>,
-) -> Response {
-    match InputService::new(sessions)
-        .send_keys(session.as_deref(), &key, delay_ms)
-        .await
-    {
-        Ok(sent) => {
-            let message = if sent.key_count == 1 {
-                format!("Sent key: {}", key)
-            } else {
-                format!("Sent {} keys: {}", sent.key_count, key)
-            };
-            Response::success(request_id, ResponseData::Ok { message })
-        }
-        Err(e) => Response::error(request_id, e),
-    }
-}
-
-/// Handle click command - click at a specific row/column coordinate.
-async fn handle_click(
-    request_id: &str,
-    sessions: &SessionManager,
-    row: u16,
-    col: u16,
-    session: Option<String>,
-) -> Response {
-    match InputService::new(sessions)
-        .send_click(session.as_deref(), row, col)
-        .await
-    {
-        Ok(()) => Response::success(
-            request_id,
-            ResponseData::Ok {
-                message: format!("Clicked at row {}, col {}", row, col),
-            },
-        ),
-        Err(e) => Response::error(request_id, e),
-    }
-}
-
-/// Handle scroll command.
-async fn handle_scroll(
-    request_id: &str,
-    sessions: &SessionManager,
-    direction: agent_terminal_core::protocol::ScrollDirection,
-    amount: u32,
-    session: Option<String>,
-) -> Response {
-    match InputService::new(sessions)
-        .send_scroll(session.as_deref(), direction, amount)
-        .await
-    {
-        Ok(sent) => {
-            let dir_str = match direction {
-                agent_terminal_core::protocol::ScrollDirection::Up => "up",
-                agent_terminal_core::protocol::ScrollDirection::Down => "down",
-            };
-            Response::success(
-                request_id,
-                ResponseData::Ok {
-                    message: format!("Scrolled {} {} times", dir_str, sent.amount),
-                },
-            )
-        }
-        Err(e) => Response::error(request_id, e),
-    }
-}
-
-/// Handle resize command.
-async fn handle_resize(
-    request_id: &str,
-    sessions: &SessionManager,
-    cols: u16,
-    rows: u16,
-    session: Option<String>,
-) -> Response {
-    match InputService::new(sessions)
-        .resize(session.as_deref(), cols, rows)
-        .await
-    {
-        Ok(()) => Response::success(
-            request_id,
-            ResponseData::Ok {
-                message: format!("Resized terminal to {}x{}", cols, rows),
-            },
-        ),
-        Err(e) => Response::error(request_id, e),
-    }
-}
-
-/// Handle wait-for command - poll for text pattern.
-async fn handle_wait_for(
-    request_id: &str,
-    sessions: &SessionManager,
-    pattern: String,
-    timeout_ms: Option<u64>,
-    regex: Option<bool>,
-    session: Option<String>,
-) -> Response {
-    match WaitService::new(sessions)
-        .wait_for(session.as_deref(), &pattern, timeout_ms, regex)
-        .await
-    {
-        Ok(outcome) => Response::success(
-            request_id,
-            ResponseData::WaitForResult {
-                found: true,
-                matched_text: Some(outcome.matched_text),
-                elapsed_ms: outcome.elapsed_ms,
-            },
-        ),
+fn observed(request_id: &str, result: Result<ObserveReply, ApiError>) -> Response {
+    match result {
+        Ok(reply) => Response::success(request_id, ResponseData::Observed(reply)),
         Err(e) => Response::error(request_id, e),
     }
 }

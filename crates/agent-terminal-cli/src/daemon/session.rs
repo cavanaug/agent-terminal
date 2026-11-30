@@ -26,6 +26,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
 use agent_terminal_core::elements::classify::{detect, ClassifyContext};
+use agent_terminal_core::elements::grid::{find_text, TextMatch};
 use agent_terminal_core::elements::segment::Cluster;
 use agent_terminal_core::elements::Element;
 use agent_terminal_core::error::ApiError;
@@ -204,6 +205,7 @@ pub fn child_env(
 
 /// Wait for the next change notification, the safety tick, or `deadline`,
 /// whichever comes first. Returns `false` once `deadline` has passed.
+#[cfg(test)]
 pub async fn next_change(rx: &mut watch::Receiver<u64>, deadline: Instant) -> bool {
     let now = Instant::now();
     if now >= deadline {
@@ -467,15 +469,20 @@ impl Session {
     /// go out as one write; otherwise `delay` separates consecutive chunks.
     ///
     /// The screen hash is captured into [`Session::last_input_hash`] under the
-    /// lock, immediately before the first byte is written.
-    pub async fn write_input(&self, chunks: &[Vec<u8>], delay: Duration) -> Result<(), ApiError> {
+    /// lock, immediately before the first byte is written, and returned.
+    pub async fn write_input(
+        &self,
+        chunks: &[Vec<u8>],
+        delay: Duration,
+    ) -> Result<String, ApiError> {
         let _guard = self.input.lock().await;
         self.ensure_running()?;
         let pre = self.current_hash();
-        *lock(&self.shared.last_input_hash) = Some(pre);
+        *lock(&self.shared.last_input_hash) = Some(pre.clone());
 
         if delay.is_zero() {
-            return self.send_bytes(chunks.concat()).await;
+            self.send_bytes(chunks.concat()).await?;
+            return Ok(pre);
         }
         for (i, chunk) in chunks.iter().enumerate() {
             if i > 0 {
@@ -484,7 +491,7 @@ impl Session {
             }
             self.send_bytes(chunk.clone()).await?;
         }
-        Ok(())
+        Ok(pre)
     }
 
     async fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), ApiError> {
@@ -645,7 +652,7 @@ impl Session {
 impl Session {
     /// Remember `snapshot` as the last one returned to a client, returning
     /// the previous one. If it carries elements, its element table replaces
-    /// the stored one (see [`Session::last_elements`]).
+    /// the stored one (what `@eN` refs resolve against).
     pub fn record_snapshot(&self, snapshot: ScreenSnapshot) -> Option<ScreenSnapshot> {
         let mut memory = lock(&self.memory);
         if let Some(elements) = &snapshot.elements {
@@ -654,22 +661,8 @@ impl Session {
         memory.last.replace(snapshot)
     }
 
-    /// The last snapshot returned for this session (the default `diff`
-    /// baseline), if any.
-    #[allow(dead_code)] // TODO(WP-E): used by observe flags / click
-    pub fn last_snapshot(&self) -> Option<ScreenSnapshot> {
-        lock(&self.memory).last.clone()
-    }
-
-    /// The element table of the last `snapshot --elements`, if any.
-    #[allow(dead_code)] // TODO(WP-E): `click @eN`
-    pub fn last_elements(&self) -> Option<Vec<Element>> {
-        lock(&self.memory).elements.clone()
-    }
-
-    /// Resolve an element ref (`e3` or `@e3`) against [`Session::last_elements`].
+    /// Resolve an element ref (`e3` or `@e3`) against the stored element table.
     /// Fails with `STALE_REF` if there is no table or the ref is unknown.
-    #[allow(dead_code)] // TODO(WP-E): `click @eN`
     pub fn resolve_element_ref(&self, reference: &str) -> Result<Element, ApiError> {
         let wanted = reference.trim_start_matches('@');
         let memory = lock(&self.memory);
@@ -681,27 +674,14 @@ impl Session {
     }
 }
 
-/// Observation API for the CLI layer (act-and-observe, `wait`, `ls`).
+/// Observation API (act-and-observe, `wait`, `click --text`).
 impl Session {
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
-    pub fn pid(&self) -> Option<u32> {
-        self.pid
-    }
-
-    /// Current change generation.
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
-    pub fn generation(&self) -> u64 {
-        *self.shared.generation.borrow()
-    }
-
     /// When the terminal state last changed.
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub fn last_change_at(&self) -> Instant {
         *lock(&self.shared.last_change_at)
     }
 
     /// Screen hash captured immediately before the most recent input write.
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub fn last_input_hash(&self) -> Option<String> {
         lock(&self.shared.last_input_hash).clone()
     }
@@ -712,16 +692,39 @@ impl Session {
         f(&lock(&self.shared.screen).emulator)
     }
 
-    /// Write one buffer of input atomically. See [`Session::write_input`].
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
-    pub async fn write_bytes(&self, bytes: &[u8]) -> Result<(), ApiError> {
+    /// The current screen hash and, when `with_text`, the screen text, read
+    /// under one lock.
+    pub fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
+        self.with_screen(|t| (screen_hash(t), with_text.then(|| t.get_text())))
+    }
+
+    /// The `nth` (1-based) occurrence of `needle` on the current screen.
+    pub fn find_text(&self, needle: &str, nth: usize) -> Option<TextMatch> {
+        self.with_screen(|t| find_text(t, needle, nth))
+    }
+}
+
+/// Helpers for the session tests.
+#[cfg(test)]
+impl Session {
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.shared.generation.borrow()
+    }
+
+    pub fn last_snapshot(&self) -> Option<ScreenSnapshot> {
+        lock(&self.memory).last.clone()
+    }
+
+    pub async fn write_bytes(&self, bytes: &[u8]) -> Result<String, ApiError> {
         self.write_input(&[bytes.to_vec()], Duration::ZERO).await
     }
 
     /// Wait until `check` yields a value, re-evaluating after every change
-    /// and on the [`SAFETY_TICK`]. Returns `None` once `deadline` passes (after
-    /// one final check).
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
+    /// and on the [`SAFETY_TICK`]. Returns `None` once `deadline` passes.
     pub async fn wait_until<T>(
         &self,
         deadline: Instant,
@@ -739,8 +742,6 @@ impl Session {
         }
     }
 
-    /// Wait for the process to exit; returns the exit status, or `None` on timeout.
-    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub async fn wait_exit(&self, deadline: Instant) -> Option<SessionStatus> {
         self.wait_until(deadline, |s| {
             let status = s.status();
@@ -1124,37 +1125,6 @@ impl SessionManager {
             .map(|s| s.id.clone())
     }
 
-    /// Write input to a running session (see [`Session::write_input`]).
-    pub async fn write_to_session(
-        &self,
-        id: &SessionId,
-        chunks: &[Vec<u8>],
-        delay: Duration,
-    ) -> Result<(), ApiError> {
-        let session = self.get(id)?;
-        session.write_input(chunks, delay).await
-    }
-
-    pub fn resize_session(&self, id: &SessionId, cols: u16, rows: u16) -> Result<(), ApiError> {
-        self.get(id)?.resize(TermSize { cols, rows })
-    }
-
-    pub fn get_terminal_size(&self, id: &SessionId) -> Result<TermSize, ApiError> {
-        Ok(self.get(id)?.size())
-    }
-
-    pub fn get_modes(&self, id: &SessionId) -> Result<TerminalModes, ApiError> {
-        Ok(self.get(id)?.modes())
-    }
-
-    pub fn subscribe(&self, id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
-        Ok(self.get(id)?.subscribe())
-    }
-
-    pub fn status(&self, id: &SessionId) -> Result<SessionStatus, ApiError> {
-        Ok(self.get(id)?.status())
-    }
-
     /// Remove sessions that exited more than the TTL ago.
     pub fn remove_expired(&self) -> usize {
         let now = Utc::now();
@@ -1338,7 +1308,14 @@ mod tests {
 
         let err = session.write_bytes(b"x").await.unwrap_err();
         assert_eq!(err.code, ErrorCode::SessionExited);
-        let err = manager.resize_session(&id, 100, 30).unwrap_err();
+        let err = manager
+            .get(&id)
+            .unwrap()
+            .resize(TermSize {
+                cols: 100,
+                rows: 30,
+            })
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::SessionExited);
         // A write that fails after the child is gone reports SESSION_EXITED.
         assert_eq!(session.write_error("EIO").code, ErrorCode::SessionExited);
@@ -1626,7 +1603,14 @@ mod tests {
         let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
         let session = manager.get(&id).unwrap();
         let before = session.generation();
-        manager.resize_session(&id, 100, 30).unwrap();
+        manager
+            .get(&id)
+            .unwrap()
+            .resize(TermSize {
+                cols: 100,
+                rows: 30,
+            })
+            .unwrap();
         assert_eq!(
             session.size(),
             TermSize {

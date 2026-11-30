@@ -6,7 +6,6 @@
 //! # Modules
 //!
 //! - [`error`]: API error types with actionable suggestions for AI consumers
-//! - [`input`]: Terminal input encoding (keys, mouse, modifiers)
 //! - [`keys`]: Key model, key notation parsers and keyboard-mode-aware encoders
 //! - [`mouse`]: Mouse event encoding
 //! - [`protocol`]: JSON-line request/response protocol
@@ -32,7 +31,6 @@ pub mod diff;
 pub mod elements;
 pub mod error;
 pub mod format;
-pub mod input;
 pub mod keys;
 pub mod mouse;
 pub mod protocol;

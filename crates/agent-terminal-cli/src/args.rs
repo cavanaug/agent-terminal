@@ -1,7 +1,11 @@
 //! CLI argument parsing with clap derive macros.
 
 use agent_terminal_core::format::{RenderFeature, RenderFeatures, RowRange};
-use agent_terminal_core::protocol::{ScrollDirection, SnapshotFormat};
+use agent_terminal_core::keys::PasteMode;
+use agent_terminal_core::protocol::{
+    ClickTarget, MouseButton, Observe, ScrollDirection, SnapshotFormat, WaitCondition,
+    DEFAULT_TIMEOUT_MS,
+};
 use agent_terminal_core::snapshot::validate_term_dim;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -89,25 +93,80 @@ Examples:
     #[command(hide = true)]
     Daemon(DaemonArgs),
 
-    /// Type literal text at the cursor
-    #[command(name = "type")]
+    /// Send keys in vim notation: `send 'ihello<Esc>:wq<CR>'`
+    #[command(after_help = "\
+Notation: plain characters are typed; <…> names a key: <CR> <Esc> <Tab> <BS>
+<Up> <PageDown> <F5> <Space>, with modifiers <C-x> <M-x> <S-Tab> <C-S-Up>.
+<lt> is a literal '<'. A '<' that does not start a key (a < b) is literal.
+Unknown keys (<Foo>) are an error, never typed.
+
+Examples:
+  agent-terminal send 'ls -la<CR>' --until '$ '
+  agent-terminal send ':wq<CR>'
+  agent-terminal send 'hello' '<C-a>' --delay 50")]
+    Send(SendArgs),
+
+    /// Type literal text (no key names, no escapes)
+    #[command(
+        name = "type",
+        after_help = "\
+The text is sent exactly as given (C:\\new stays C:\\new); newlines are sent as
+Enter. Multi-line text is wrapped in bracketed paste when the program enabled
+it (--paste auto).
+
+Examples:
+  agent-terminal type 'hello world'
+  agent-terminal type \"$(cat snippet.py)\" --paste always"
+    )]
     Type(TypeArgs),
 
-    /// Press keys
-    #[command(alias = "key")]
+    /// Press keys: `press Tab Tab Enter`, `press C-c`, `press Control+Shift+Up`
+    #[command(
+        alias = "key",
+        after_help = "\
+Keys: names (Enter Tab Esc BS Up Down PageUp Home F1…F12 Space), single
+characters (a : /), with modifiers as C-x / M-x / S-Tab (tmux), <C-x> (vim)
+or Control+Alt+Shift+Super+KEY (Playwright). Each argument may hold several
+keys separated by spaces. Combinations the program cannot distinguish in its
+current keyboard mode (e.g. C-S-c without the kitty protocol) are an error.
+
+Examples:
+  agent-terminal press Enter
+  agent-terminal press Down --repeat 3 --until-change
+  agent-terminal press 'C-x m' --delay 100"
+    )]
     Press(PressArgs),
 
-    /// Click at a row and column (0-indexed)
+    /// Click a cell, an element (@eN) or on-screen text
+    #[command(after_help = "\
+Targets:
+  click ROW COL              0-based cell
+  click @e3                  element from the last 'snapshot --elements'
+  click --text OK [--nth 2]  centre of the Nth occurrence of the text
+
+The program must have enabled mouse reporting (exit 7 otherwise; use keys).")]
     Click(ClickArgs),
 
-    /// Scroll up or down
+    /// Scroll with the mouse wheel (or arrow keys on the alternate screen)
     Scroll(ScrollArgs),
 
     /// Resize the terminal
     Resize(ResizeArgs),
 
-    /// Wait for text or a regex to appear on screen
-    #[command(alias = "wait-for")]
+    /// Wait for text, a regex, a screen change, a quiet screen, or exit
+    #[command(
+        alias = "wait-for",
+        after_help = "\
+Conditions (exactly one of TEXT, -r, --change, --exit; or --stable alone):
+  wait 'Ready'                 text appears          wait --gone Loading
+  wait -r 'v[0-9]+'            regex matches
+  wait --change [HASH]         screen differs from HASH (default: before the last input)
+  wait --stable 500            screen unchanged for 500 ms (also combines with the above)
+  wait --exit                  process exits (JSON data has exit_code)
+
+Prints nothing on success; JSON data: {matched, elapsed_ms, hash, exit_code}.
+On an exited session an unmet TEXT/regex fails at once with SESSION_EXITED."
+    )]
     Wait(WaitArgs),
 
     /// Print the screen
@@ -334,31 +393,156 @@ pub struct DiffArgs {
     pub format: DiffFormat,
 }
 
+/// Act-and-observe flags shared by the input commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+#[command(next_help_heading = "Observe")]
+pub struct ObserveArgs {
+    /// After sending, wait until TEXT appears
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["until_regex", "until_change"])]
+    pub until: Option<String>,
+
+    /// After sending, wait until the regex matches
+    #[arg(long, value_name = "RE", conflicts_with = "until_change")]
+    pub until_regex: Option<String>,
+
+    /// After sending, wait until the screen differs from just before the input
+    #[arg(long)]
+    pub until_change: bool,
+
+    /// Then wait until the screen has been unchanged for MS
+    #[arg(long, value_name = "MS")]
+    pub settle: Option<u64>,
+
+    /// Budget for waiting, in milliseconds
+    #[arg(short = 't', long, value_name = "MS", default_value_t = DEFAULT_TIMEOUT_MS)]
+    pub timeout: u64,
+
+    /// Print a snapshot afterwards (with --json: data.snapshot)
+    #[arg(long)]
+    pub snapshot: bool,
+}
+
+impl ObserveArgs {
+    /// The protocol form; `json` selects the snapshot format.
+    pub fn to_observe(&self, json: bool) -> Observe {
+        Observe {
+            until: self.until.clone(),
+            until_regex: self.until_regex.clone(),
+            until_change: self.until_change,
+            settle_ms: self.settle,
+            timeout_ms: Some(self.timeout),
+            snapshot: self.snapshot.then_some(if json {
+                SnapshotFormat::Json
+            } else {
+                SnapshotFormat::Text
+            }),
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SendArgs {
+    /// Input in vim notation (several arguments are concatenated)
+    #[arg(required = true, num_args = 1.., value_name = "STR")]
+    pub input: Vec<String>,
+
+    /// Delay between inputs in ms (text is then sent one character at a time; max 10000)
+    #[arg(long, default_value_t = 0, value_name = "MS")]
+    pub delay: u32,
+
+    #[command(flatten)]
+    pub observe: ObserveArgs,
+}
+
 #[derive(Debug, clap::Args)]
 pub struct TypeArgs {
     /// Text to type (several arguments are joined with one space)
-    #[arg(required = true, num_args = 1..)]
+    #[arg(required = true, num_args = 1.., value_name = "TEXT")]
     pub text: Vec<String>,
+
+    /// Bracketed paste: auto = only multi-line/control text, always, never
+    #[arg(long, value_enum, default_value_t = PasteMode::Auto)]
+    pub paste: PasteMode,
+
+    #[command(flatten)]
+    pub observe: ObserveArgs,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct PressArgs {
-    /// Keys to press, in order (e.g. Enter, Control+C, "Control+X m")
-    #[arg(required = true, num_args = 1..)]
+    /// Keys to press, in order (e.g. Enter, C-c, "Tab Tab", Control+Shift+Up)
+    #[arg(required = true, num_args = 1.., value_name = "KEY")]
     pub keys: Vec<String>,
+
+    /// Press the whole key list N times (max 256 keys in total)
+    #[arg(long, default_value_t = 1, value_name = "N",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub repeat: u32,
 
     /// Delay between keys in milliseconds (max 10000)
     #[arg(long, default_value_t = 0, value_name = "MS")]
     pub delay: u32,
+
+    #[command(flatten)]
+    pub observe: ObserveArgs,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct ClickArgs {
-    /// Row (0-indexed)
-    pub row: u16,
+    /// ROW COL (0-based) or an element ref @eN
+    #[arg(num_args = 0..=2, value_name = "TARGET", required_unless_present = "text")]
+    pub target: Vec<String>,
 
-    /// Column (0-indexed)
-    pub col: u16,
+    /// Click the centre of this text on screen
+    #[arg(long, value_name = "STR", conflicts_with = "target")]
+    pub text: Option<String>,
+
+    /// Which occurrence of --text (1-based)
+    #[arg(long, value_name = "N", default_value_t = 1, requires = "text",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub nth: u32,
+
+    /// Mouse button
+    #[arg(long, value_enum, default_value_t = MouseButton::Left)]
+    pub button: MouseButton,
+
+    /// Double-click
+    #[arg(long)]
+    pub double: bool,
+
+    #[command(flatten)]
+    pub observe: ObserveArgs,
+}
+
+impl ClickArgs {
+    /// The click target: `ROW COL`, `@eN` or `--text STR [--nth N]`.
+    pub fn target(&self) -> Result<ClickTarget, String> {
+        if let Some(text) = &self.text {
+            return Ok(ClickTarget::Text {
+                text: text.clone(),
+                nth: self.nth,
+            });
+        }
+        match self.target.as_slice() {
+            [one] if one.starts_with('@') => Ok(ClickTarget::Ref {
+                reference: one.clone(),
+            }),
+            [row, col] => {
+                let parse = |s: &str, what: &str| {
+                    s.parse::<u16>()
+                        .map_err(|_| format!("invalid {what} '{s}' (expected a 0-based number)"))
+                };
+                Ok(ClickTarget::Cell {
+                    row: parse(row, "row")?,
+                    col: parse(col, "column")?,
+                })
+            }
+            _ => Err(format!(
+                "expected ROW COL, @eN or --text STR, got '{}'",
+                self.target.join(" ")
+            )),
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -367,9 +551,12 @@ pub struct ScrollArgs {
     #[arg(value_enum)]
     pub direction: ScrollDirection,
 
-    /// Number of lines to scroll
+    /// Number of steps (1..=1000)
     #[arg(default_value_t = 1)]
     pub amount: u32,
+
+    #[command(flatten)]
+    pub observe: ObserveArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -377,6 +564,9 @@ pub struct ResizeArgs {
     /// New size as COLSxROWS, or COLS ROWS
     #[arg(required = true, num_args = 1..=2, value_name = "SIZE")]
     pub size: Vec<String>,
+
+    #[command(flatten)]
+    pub observe: ObserveArgs,
 }
 
 impl ResizeArgs {
@@ -392,16 +582,51 @@ impl ResizeArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct WaitArgs {
-    /// Text (or regex with -r) to wait for
-    pub pattern: String,
+    /// Text to wait for
+    #[arg(value_name = "TEXT")]
+    pub text: Option<String>,
+
+    /// Wait until this regex matches
+    #[arg(short = 'r', long, value_name = "RE")]
+    pub regex: Option<String>,
+
+    /// Wait until TEXT / the regex is gone instead
+    #[arg(long)]
+    pub gone: bool,
+
+    /// Wait until the screen hash differs from HASH (default: the hash before the last input)
+    #[arg(long, value_name = "HASH", num_args = 0..=1, default_missing_value = "")]
+    pub change: Option<String>,
+
+    /// Wait until the screen has been unchanged for MS (after any other condition)
+    #[arg(long, value_name = "MS")]
+    pub stable: Option<u64>,
+
+    /// Wait for the process to exit
+    #[arg(long)]
+    pub exit: bool,
 
     /// Timeout in milliseconds
-    #[arg(short, long, default_value_t = 30000, value_name = "MS")]
+    #[arg(short = 't', long, default_value_t = DEFAULT_TIMEOUT_MS, value_name = "MS")]
     pub timeout: u64,
 
-    /// Treat the pattern as a regex
-    #[arg(short, long)]
-    pub regex: bool,
+    /// Print a snapshot afterwards (with --json: data.snapshot)
+    #[arg(long)]
+    pub snapshot: bool,
+}
+
+impl WaitArgs {
+    pub fn condition(&self) -> WaitCondition {
+        WaitCondition {
+            text: self.text.clone(),
+            regex: self.regex.clone(),
+            gone: self.gone,
+            change: self.change.is_some(),
+            change_from: self.change.clone().filter(|h| !h.is_empty()),
+            stable_ms: self.stable,
+            exit: self.exit,
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
