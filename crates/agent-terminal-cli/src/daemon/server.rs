@@ -776,6 +776,7 @@ async fn handle_snapshot(
     match format {
         SnapshotFormat::Ansi => {
             let state = &captured.screen_state;
+            // TODO(v1-integration): use screen_hash + real status
             let header = SnapshotHeader {
                 session: header_session,
                 size: state.size,

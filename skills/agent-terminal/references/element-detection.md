@@ -27,9 +27,9 @@ merged when they are all inverse video, or all share the same non-default
 background colour. Each merged run (a *segment*) is trimmed: `col`, `width`
 and `text` always describe the trimmed text, never surrounding padding.
 
-A segment is a **highlight** when its trimmed text:
-- is non-empty and not made only of box-drawing/block characters,
-- is at most **40 columns** wide, and
+A segment is a **highlight** when:
+- its trimmed text is non-empty and not made only of box-drawing/block characters,
+- the whole run, including padding, is at most **40 columns** wide, and
 - the run is narrower than the full screen width (full-width bars such as
   status lines are never highlights).
 
@@ -46,7 +46,9 @@ panel or dialog body, not a selection).
    underscore runs) become one element each, using rules 1–3 plus empty
    bracket fields `[      ]` → Input (confidence 0.6)
 5. **Highlight** - a highlight segment with no tokens → Button, focused
-   (inverse video: confidence 1.0; background colour: confidence 0.7)
+   (inverse video: confidence 1.0; background colour: confidence 0.7) —
+   unless its text is, or contains, a non-interactive bracket (see below),
+   in which case the segment yields nothing
 
 Focus and confidence adjustments:
 - A token inside a highlight is `focused` and its confidence is raised to the
@@ -83,8 +85,10 @@ Example detection:
 1. **Bracket patterns** (confidence 0.8)
    - Exactly one bracket pair with a non-blank label and no nested brackets
    - Square `[Save]`, angle `<Yes>`, parentheses `(Submit)`, CJK `【确认】` `「OK」`
+   - `(…)` and `<…>` labels may have at most two words (`<Go Back>` yes,
+     `(see the docs)` no)
 2. **Inverse-video highlight** (confidence 1.0, focused)
-   - Short inverse runs (≤ 40 columns, not full width), e.g. a selected menu item
+   - Short inverse runs (≤ 40 columns including padding, not full width), e.g. a selected menu item
 3. **Background-colour highlight** (confidence 0.7, focused)
    - Short runs with a non-default background that does not continue on the
      rows above/below
@@ -127,12 +131,14 @@ Bracketed text matching any of these is never returned as an element:
 
 | Pattern | Example | Rule |
 |---------|---------|------|
-| Status tags | `[INFO]`, `[WARN]`, `[ERROR]`, `[DEBUG]`, `[FAIL]` | Exact uppercase label from: INFO, WARN, WARNING, ERROR, ERR, DEBUG, TRACE, FATAL, CRIT, CRITICAL, NOTICE, NOTE, PASS, PASSED, FAIL, FAILED, SKIP, SKIPPED, DONE, TODO |
-| Numeric tags | `[1]`, `[12]`, `[2/5]`, `[50%]`, `(3)` | Label has a digit and only digits, `/ , . : %` and spaces |
+| Status tags | `[INFO]`, `[warn]`, `[Error]`, `[DEBUG]`, `[FAIL]` | Label (case-insensitive) is one of: INFO, WARN, WARNING, ERROR, ERR, DEBUG, TRACE, FATAL, CRIT, CRITICAL, NOTICE, NOTE, PASS, PASSED, FAIL, FAILED, SKIP, SKIPPED, DONE, TODO |
+| Numeric / date tags | `[1]`, `[12]`, `[2/5]`, `[50%]`, `(3)`, `[2026-11-29]` | Label has a digit and only digits, `/ , . : % -` and spaces |
 | URLs | `<https://example.com>` | Label contains `://` or `www.` |
 | Progress bars | `[=====>    ]`, `[████░░░░]` | ≥ 80% of the label is `= > - # █ ░ ▓ ▒` or space |
 | Box drawing | `[──────]` | Label contains a box-drawing/block character (U+2500–U+259F) |
 
+A highlight whose text is or contains one of these is not a button either.
+`(…)`/`<…>` text with more than two words (`a < b and c > d`) is not a button.
 Plain text (including bare URLs, `1)`/`a)` menu prefixes and full-width status
 bars) is never an element. All of it remains readable in the snapshot rows.
 
@@ -160,26 +166,23 @@ Element width uses Unicode display width:
 
 This matches terminal column alignment.
 
-## Content Hash
+## Screen Hash
 
-Each snapshot includes a `content_hash` field for change detection:
+Every snapshot carries a `hash`: 16 lowercase hex characters (FNV-1a 64) over
+the screen size, the cursor (row, col, visible) and every cell's text, style
+attributes and colours. Identical screens hash identically; any visible change
+changes it — including **style-only** changes (e.g. a highlight moving to a
+different item with the same text) and **cursor-only** moves.
 
 ```json
-{
-  "content_hash": 12345678901234567890,
-  ...
-}
+{ "hash": "0123456789abcdef", ... }
 ```
 
-The hash is computed from the visible screen text content. Use it to:
-- Detect if the screen changed between snapshots
-- Avoid re-processing unchanged screens
+You rarely need to compare hashes yourself: input commands can wait for the
+screen to change and settle in the same call:
 
 ```bash
-HASH1=$(agent-terminal snapshot --format json | jq -r '.content_hash')
-agent-terminal press Tab
-HASH2=$(agent-terminal snapshot --format json | jq -r '.content_hash')
-[ "$HASH1" != "$HASH2" ] && echo "Screen changed"
+agent-terminal press -s app Tab --until-change --settle 100
 ```
 
 ## Best Practices
@@ -190,12 +193,12 @@ Elements tell you WHAT is on screen. Use keyboard to interact:
 
 ```bash
 # See what's on screen
-agent-terminal snapshot --format json | jq '.elements[] | {kind, text, row, col, checked}'
+agent-terminal snapshot --format json --elements | jq '.elements[] | {ref, kind, text, row, col, checked}'
 
 # Navigate with keyboard
-agent-terminal press Tab    # Move between elements
-agent-terminal press Space  # Toggle checkboxes
-agent-terminal press Enter  # Activate buttons
+agent-terminal press Tab --until-change --settle 100    # Move between elements
+agent-terminal press Space --until-change --settle 100  # Toggle checkboxes
+agent-terminal press Enter                              # Activate buttons
 ```
 
 ### 2. Check Confidence Levels
@@ -204,20 +207,20 @@ Higher confidence means more reliable detection:
 
 ```bash
 # Filter to high-confidence elements only
-agent-terminal snapshot --format json | jq '.elements[] | select(.confidence >= 0.8)'
+agent-terminal snapshot --format json --elements | jq '.elements[] | select(.confidence >= 0.8)'
 ```
 
 ### 3. Find Elements by Content or Position
 
 ```bash
 # Find element by text content
-agent-terminal snapshot --format json | jq '.elements[] | select(.text | contains("Save"))'
+agent-terminal snapshot --format json --elements | jq '.elements[] | select(.text | contains("Save"))'
 
 # Find element at specific position
-agent-terminal snapshot --format json | jq '.elements[] | select(.row == 5 and .col == 10)'
+agent-terminal snapshot --format json --elements | jq '.elements[] | select(.row == 5 and .col == 10)'
 
 # Get first toggle
-agent-terminal snapshot --format json | jq '[.elements[] | select(.kind == "toggle")][0]'
+agent-terminal snapshot --format json --elements | jq '[.elements[] | select(.kind == "toggle")][0]'
 ```
 
 ## Limitations
@@ -226,12 +229,14 @@ agent-terminal snapshot --format json | jq '[.elements[] | select(.kind == "togg
 
 1. **Menu items without markers** - Plain text menus need keyboard navigation
 2. **Custom widgets** - Non-standard UI patterns may not be recognized
-3. **Wide or full-width highlights** - Highlights wider than 40 columns or spanning the whole row (status bars) are ignored
-4. **Disabled elements** - No distinction between enabled/disabled
+3. **Wide or full-width highlights** - Inverse/background runs wider than 40 columns (measured including their padding, not just the label) or spanning the whole row (status bars) are ignored
+4. **Long `(…)` / `<…>` labels** - Parenthesized or angle-bracketed text with more than two words (`(see the docs)`, `a < b and c > d`) is not a button; square-bracket labels have no word limit
+5. **Status, numeric and date tags** - `[1]`, `[INFO]`, `[warn]`, `[2026-11-29]` are never buttons, even when highlighted
+6. **Disabled elements** - No distinction between enabled/disabled
 
 ### What Detection Cannot Do
 
-1. **Click elements directly by name** - Use row/col with click command
+1. **Keep refs across screens** - `e1`, `e2`, … are per snapshot; take a new `snapshot --elements` before `click @eN` after the screen changes
 2. **Track elements across screens** - Elements may move; use text content to re-find
 
 ## Troubleshooting
@@ -240,12 +245,12 @@ agent-terminal snapshot --format json | jq '[.elements[] | select(.kind == "togg
 
 1. Check if the app uses standard patterns:
    ```bash
-   agent-terminal snapshot --format json --render text  # View raw screen text rows
+   agent-terminal snapshot --format text -n  # View raw screen text rows
    ```
 
 2. Look for highlighted (focused) elements:
    ```bash
-   agent-terminal snapshot --format json | jq '.elements[] | select(.focused)'
+   agent-terminal snapshot --format json --elements | jq '.elements[] | select(.focused)'
    ```
 
 ### Wrong Element Kind
@@ -265,39 +270,29 @@ Element positions may change between snapshots. Track elements by:
 
 ```bash
 #!/bin/bash
-SESSION="form"
-
 # 1. Spawn application
-agent-terminal spawn --name $SESSION dialog --checklist "Options:" 15 50 4 \
+agent-terminal spawn --name app -- dialog --checklist "Options:" 15 50 4 \
     "opt1" "Feature A" on \
     "opt2" "Feature B" off \
     "opt3" "Feature C" on \
     "opt4" "Feature D" off
 
 # 2. Analyze initial state
-echo "Initial state:"
-SNAP=$(agent-terminal snapshot -s $SESSION --format json)
-echo "$SNAP" | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
+SNAP=$(agent-terminal snapshot -s app --format json --elements)
+echo "$SNAP" | jq '.elements[] | select(.kind == "toggle") | {ref, text, checked}'
 
-# 3. Find unchecked toggles
-UNCHECKED=$(echo "$SNAP" | jq '[.elements[] | select(.kind == "toggle" and .checked == false)] | length')
-echo "Unchecked toggles: $UNCHECKED"
+# 3. Move to opt2 and toggle it, waiting for the screen to update each time
+agent-terminal press -s app Down --until-change --settle 100
+agent-terminal press -s app Space --until-change --settle 100
 
-HASH=$(echo "$SNAP" | jq -r '.content_hash')
+# 4. Check the new state (refs are renumbered per snapshot)
+agent-terminal snapshot -s app --format json --elements \
+    | jq '.elements[] | {ref, kind, text, checked, focused}'
 
-# 4. Navigate and toggle opt2
-agent-terminal press -s $SESSION ArrowDown   # Move to opt2
-agent-terminal press -s $SESSION Space       # Toggle it
+# 5. Activate a button by ref from that snapshot (e.g. <  OK  > as e3);
+#    if the program has no mouse support, use keys instead (Tab / Enter)
+agent-terminal click -s app @e3
 
-# 5. Verify change via content_hash
-agent-terminal snapshot -s $SESSION --format json --await-change "$HASH" --settle 50 > /dev/null
-
-# 6. Confirm and check final state
-agent-terminal press -s $SESSION Enter
-
-echo "Final state:"
-agent-terminal snapshot -s $SESSION --format json | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
-
-# 7. Cleanup
-agent-terminal kill -s $SESSION
+# 6. Cleanup
+agent-terminal close app
 ```
