@@ -139,7 +139,7 @@ jobs:
       - name: Check the binary is static
         if: endsWith(matrix.target, '-musl')
         run: |
-          file target/${{ matrix.target }}/release/agent-terminal | tee /dev/stderr | grep -Eq 'static(-pie)? linked'
+          file target/${{ matrix.target }}/release/agent-terminal | tee /dev/stderr | grep -Eq 'static(-pie)? linked|statically linked'
       - uses: actions/download-artifact@v8
         with:
           name: completions

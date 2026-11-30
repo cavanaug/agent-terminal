@@ -39,7 +39,9 @@ impl Sandbox {
     }
 
     fn log(&self) -> String {
-        fs::read_to_string(self.run_dir().join(format!("{}.log", self.instance)))
+        // Lossy: debug logs can contain raw PTY bytes that are not UTF-8.
+        fs::read(self.run_dir().join(format!("{}.log", self.instance)))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
     }
 
@@ -283,7 +285,8 @@ fn all_steps_share_one_connection() {
         "close b",
     ]);
     assert!(out.status.success(), "{}", describe(&out));
-    assert_eq!(accepted() - before, 1, "daemon log:\n{}", sb.log());
+    let after = accepted();
+    assert_eq!(after, before + 1, "daemon log:\n{}", sb.log());
 }
 
 #[test]
