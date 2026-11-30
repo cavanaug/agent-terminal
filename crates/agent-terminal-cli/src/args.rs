@@ -12,6 +12,10 @@ const SESSION_HELP: &str = "Target session by name or ID [default: default]";
 #[derive(Debug, Parser)]
 #[command(name = "agent-terminal", version)]
 pub struct Cli {
+    /// Daemon instance to talk to (selects the socket) [default: default]
+    #[arg(long, global = true, value_name = "NAME")]
+    pub instance: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -168,10 +172,17 @@ Examples:
     Completions(CompletionsArgs),
 
     /// Start the daemon process (usually auto-started)
-    Daemon,
+    Daemon(DaemonArgs),
 
     /// Stop the daemon process
     Stop,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DaemonArgs {
+    /// Stay attached and log to stderr instead of the instance log file
+    #[arg(long)]
+    pub foreground: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -241,6 +252,15 @@ pub struct SpawnArgs {
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
 
+    /// Set an environment variable for the spawned process (repeatable)
+    #[arg(long = "env", value_name = "K=V", value_parser = parse_env_pair)]
+    pub env: Vec<(String, String)>,
+
+    /// Start from a minimal environment (PATH, HOME, USER, LANG, LC_*, SHELL)
+    /// instead of the caller's full environment
+    #[arg(long)]
+    pub clean_env: bool,
+
     /// Terminal type advertised to the spawned process [default: 256color]
     ///
     /// Controls what terminal capabilities the application sees.
@@ -251,6 +271,16 @@ pub struct SpawnArgs {
     /// Terminal size as COLSxROWS (e.g. 120x60) [default: 80x24]
     #[arg(long, value_name = "COLSxROWS", value_parser = parse_geometry)]
     pub geometry: Option<(u16, u16)>,
+}
+
+/// Parse a `K=V` environment assignment.
+fn parse_env_pair(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((key, value)) if !key.is_empty() && !key.contains('\0') && !value.contains('\0') => {
+            Ok((key.to_string(), value.to_string()))
+        }
+        _ => Err(format!("expected K=V, got '{s}'")),
+    }
 }
 
 /// Parse a geometry string like "120x60" into (cols, rows).
@@ -497,7 +527,9 @@ For advanced terminal-state synchronization, prefer agent-terminal snapshot --aw
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, DiffArgs, DiffCommands, DiffSnapshotArgs, EXAMPLES_TEXT};
+    use super::{
+        Cli, Commands, DaemonArgs, DiffArgs, DiffCommands, DiffSnapshotArgs, EXAMPLES_TEXT,
+    };
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -704,6 +736,53 @@ mod tests {
 
         let err = err.to_string();
         assert!(err.contains("--workspace"), "unexpected clap error: {err}");
+    }
+
+    #[test]
+    fn spawn_parses_env_and_clean_env() {
+        let cli = Cli::parse_from([
+            "agent-terminal",
+            "spawn",
+            "--env",
+            "FOO=a=b",
+            "--env",
+            "EMPTY=",
+            "--clean-env",
+            "sh",
+        ]);
+        match cli.command {
+            Commands::Spawn(args) => {
+                assert_eq!(
+                    args.env,
+                    vec![
+                        ("FOO".to_string(), "a=b".to_string()),
+                        ("EMPTY".to_string(), String::new())
+                    ]
+                );
+                assert!(args.clean_env);
+            }
+            other => panic!("expected spawn, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["agent-terminal", "spawn", "--env", "NOEQ", "sh"]).is_err());
+        assert!(Cli::try_parse_from(["agent-terminal", "spawn", "--env", "=v", "sh"]).is_err());
+    }
+
+    #[test]
+    fn instance_is_a_global_flag() {
+        let cli = Cli::parse_from(["agent-terminal", "list-sessions", "--instance", "work"]);
+        assert_eq!(cli.instance.as_deref(), Some("work"));
+        let cli = Cli::parse_from([
+            "agent-terminal",
+            "--instance",
+            "w2",
+            "daemon",
+            "--foreground",
+        ]);
+        assert_eq!(cli.instance.as_deref(), Some("w2"));
+        assert!(matches!(
+            cli.command,
+            Commands::Daemon(DaemonArgs { foreground: true })
+        ));
     }
 
     #[test]

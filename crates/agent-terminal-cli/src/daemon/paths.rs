@@ -1,147 +1,191 @@
-//! Socket and PID file path resolution.
+//! Runtime directory and per-instance file paths.
 //!
-//! Priority for the runtime directory:
-//! 1. `AGENT_TERMINAL_SOCKET_DIR` (explicit override)
-//! 2. `XDG_RUNTIME_DIR/agent-terminal` (Linux standard)
-//! 3. `~/.agent-terminal` (home directory fallback)
-//! 4. `/tmp/agent-terminal` (last resort)
+//! An *instance* selects one daemon (and therefore one socket). It comes from
+//! the global `--instance` flag or `AGENT_TERMINAL_INSTANCE`, default
+//! `default`. Invalid names are an error, never silently mapped.
 //!
-//! Session support via `AGENT_TERMINAL_SESSION` env var (default: `default`).
-//! Each session gets its own socket and PID file under the resolved runtime
-//! directory: `{runtime_dir}/{session}.sock` and `{runtime_dir}/{session}.pid`.
+//! Runtime directory priority:
+//! 1. `AGENT_TERMINAL_SOCKET_DIR` (explicit override; must be ours if it exists)
+//! 2. `$XDG_RUNTIME_DIR/agent-terminal`
+//! 3. `$TMPDIR/agent-terminal-$UID` (fallback `/tmp/agent-terminal-$UID`)
+//!
+//! Per-instance files: `{instance}.sock`, `.lock`, `.pid`, `.log`.
 
 use std::env;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
-const SESSION_ENV_VAR: &str = "AGENT_TERMINAL_SESSION";
-const SOCKET_DIR_ENV_VAR: &str = "AGENT_TERMINAL_SOCKET_DIR";
+use agent_terminal_core::error::ApiError;
+
+pub const INSTANCE_ENV_VAR: &str = "AGENT_TERMINAL_INSTANCE";
+pub const SOCKET_DIR_ENV_VAR: &str = "AGENT_TERMINAL_SOCKET_DIR";
 const XDG_RUNTIME_DIR_ENV_VAR: &str = "XDG_RUNTIME_DIR";
+const TMPDIR_ENV_VAR: &str = "TMPDIR";
 const XDG_RUNTIME_SUBDIR: &str = "agent-terminal";
-const HOME_RUNTIME_SUBDIR: &str = ".agent-terminal";
-const TEMP_RUNTIME_SUBDIR: &str = "agent-terminal";
+pub const DEFAULT_INSTANCE: &str = "default";
+const MAX_INSTANCE_LEN: usize = 64;
 
-/// Get current session name from env or default.
-pub fn get_session() -> String {
-    env::var(SESSION_ENV_VAR).unwrap_or_else(|_| "default".to_string())
-}
-
-fn resolve_socket_dir(home_dir: Option<PathBuf>, temp_dir: PathBuf) -> PathBuf {
-    // 1. Explicit override (ignore empty)
-    if let Ok(dir) = env::var(SOCKET_DIR_ENV_VAR) {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-
-    // 2. XDG_RUNTIME_DIR (Linux standard, ignore empty)
-    if let Ok(runtime_dir) = env::var(XDG_RUNTIME_DIR_ENV_VAR) {
-        if !runtime_dir.is_empty() {
-            return PathBuf::from(runtime_dir).join(XDG_RUNTIME_SUBDIR);
-        }
-    }
-
-    // 3. Home directory fallback
-    if let Some(home) = home_dir {
-        return home.join(HOME_RUNTIME_SUBDIR);
-    }
-
-    // 4. Last resort: temp dir
-    temp_dir.join(TEMP_RUNTIME_SUBDIR)
-}
-
-/// Get socket directory with priority fallback.
-///
-/// Priority:
-/// 1. `AGENT_TERMINAL_SOCKET_DIR` (explicit override, ignores empty string)
-/// 2. `XDG_RUNTIME_DIR/agent-terminal` (Linux standard, ignores empty string)
-/// 3. `~/.agent-terminal` (home directory fallback)
-/// 4. System temp dir + `agent-terminal` (last resort)
-pub fn get_socket_dir() -> PathBuf {
-    resolve_socket_dir(dirs::home_dir(), env::temp_dir())
-}
-
-/// Validate a session name to prevent path traversal attacks.
-///
-/// Session names must:
-/// - Be non-empty
-/// - Contain only alphanumeric characters, hyphens, and underscores
-/// - Not start with a hyphen (could be interpreted as option)
-///
-/// Returns the sanitized name or a safe default if invalid.
-pub(crate) fn sanitize_session_name(name: &str) -> String {
-    // Check if valid: non-empty, safe chars, doesn't start with hyphen
-    let is_valid = !name.is_empty()
+/// Validate an instance name: `[A-Za-z0-9_-]{1,64}`, not starting with `-`.
+pub fn validate_instance_name(name: &str) -> Result<(), ApiError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_INSTANCE_LEN
         && !name.starts_with('-')
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-
-    if is_valid {
-        name.to_string()
+    if valid {
+        Ok(())
     } else {
-        // Log warning and use safe fallback
-        tracing::warn!(
-            "Invalid session name '{}', using 'default'. Names must contain only alphanumeric, hyphen, underscore.",
-            name
+        Err(ApiError::invalid_input_with_suggestion(
+            format!("Invalid instance name '{}'", name.escape_debug()),
+            "Instance names use 1-64 letters, digits, '-' or '_' and must not start with '-' (set via --instance or AGENT_TERMINAL_INSTANCE)",
+        ))
+    }
+}
+
+/// Pick the instance: explicit flag, else `AGENT_TERMINAL_INSTANCE`, else
+/// `default`. The result is validated.
+pub fn resolve_instance(flag: Option<&str>) -> Result<String, ApiError> {
+    let name = match flag {
+        Some(name) => name.to_string(),
+        None => env::var(INSTANCE_ENV_VAR).unwrap_or_else(|_| DEFAULT_INSTANCE.to_string()),
+    };
+    validate_instance_name(&name)?;
+    Ok(name)
+}
+
+/// Where the runtime directory comes from (decides how strictly it is checked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirOrigin {
+    /// `AGENT_TERMINAL_SOCKET_DIR`: require ownership, never chmod.
+    UserSupplied,
+    /// A directory agent-terminal owns: require ownership and mode 0700.
+    Owned,
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Resolve the runtime directory from the environment.
+pub fn resolve_runtime_dir() -> (PathBuf, DirOrigin) {
+    if let Some(dir) = non_empty_env(SOCKET_DIR_ENV_VAR) {
+        return (PathBuf::from(dir), DirOrigin::UserSupplied);
+    }
+    if let Some(dir) = non_empty_env(XDG_RUNTIME_DIR_ENV_VAR) {
+        return (
+            PathBuf::from(dir).join(XDG_RUNTIME_SUBDIR),
+            DirOrigin::Owned,
         );
-        "default".to_string()
     }
+    let tmp = non_empty_env(TMPDIR_ENV_VAR).unwrap_or_else(|| "/tmp".to_string());
+    (
+        PathBuf::from(tmp).join(format!("agent-terminal-{}", current_uid())),
+        DirOrigin::Owned,
+    )
 }
 
-/// Get socket path for a session.
+/// Create (mode 0700) and validate the runtime directory.
 ///
-/// If no session is provided, uses the current session from `get_session()`.
-/// Session names are sanitized to prevent path traversal.
-pub fn get_socket_path(session: Option<&str>) -> PathBuf {
-    let sess = session.map(String::from).unwrap_or_else(get_session);
-    let safe_sess = sanitize_session_name(&sess);
-    get_socket_dir().join(format!("{}.sock", safe_sess))
-}
+/// Rejects symlinks, non-directories and directories owned by another user.
+/// For directories we own the mode must be 0700 (an existing one with looser
+/// permissions is tightened); a user-supplied directory is never chmod'ed.
+pub fn ensure_runtime_dir(dir: &Path, origin: DirOrigin) -> Result<(), ApiError> {
+    let unsafe_dir = |why: String| {
+        ApiError::daemon_unavailable(format!(
+            "Refusing to use runtime directory {}: {}",
+            dir.display(),
+            why
+        ))
+    };
 
-/// Get PID file path for a session.
-///
-/// If no session is provided, uses the current session from `get_session()`.
-/// Session names are sanitized to prevent path traversal.
-pub fn get_pid_path(session: Option<&str>) -> PathBuf {
-    let sess = session.map(String::from).unwrap_or_else(get_session);
-    let safe_sess = sanitize_session_name(&sess);
-    get_socket_dir().join(format!("{}.pid", safe_sess))
-}
-
-pub fn history_root(workspace_root: &std::path::Path) -> PathBuf {
-    workspace_root.join(".agent-terminal").join("snapshots")
-}
-
-/// Ensure socket directory exists with secure permissions (0700 on Unix).
-pub fn ensure_socket_dir() -> std::io::Result<()> {
-    let dir = get_socket_dir();
-    std::fs::create_dir_all(&dir)?;
-
-    #[cfg(unix)]
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(()) => {}
+        Err(e) => return Err(unsafe_dir(format!("cannot create it ({e})"))),
     }
 
+    let meta =
+        std::fs::symlink_metadata(dir).map_err(|e| unsafe_dir(format!("cannot stat it ({e})")))?;
+    if meta.file_type().is_symlink() {
+        return Err(unsafe_dir("it is a symlink".into()));
+    }
+    if !meta.is_dir() {
+        return Err(unsafe_dir("it is not a directory".into()));
+    }
+    if meta.uid() != current_uid() {
+        return Err(unsafe_dir(format!(
+            "it is owned by uid {}, not {}",
+            meta.uid(),
+            current_uid()
+        )));
+    }
+    if origin == DirOrigin::Owned && meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| unsafe_dir(format!("cannot restrict its permissions ({e})")))?;
+    }
     Ok(())
+}
+
+/// Files belonging to one daemon instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePaths {
+    pub instance: String,
+    pub dir: PathBuf,
+    pub origin: DirOrigin,
+    pub socket: PathBuf,
+    pub lock: PathBuf,
+    pub pid: PathBuf,
+    pub log: PathBuf,
+}
+
+impl RuntimePaths {
+    /// Paths for `instance` (must already be validated) under the resolved
+    /// runtime directory. Does not touch the filesystem.
+    pub fn for_instance(instance: &str) -> Self {
+        let (dir, origin) = resolve_runtime_dir();
+        Self::in_dir(instance, dir, origin)
+    }
+
+    pub fn in_dir(instance: &str, dir: PathBuf, origin: DirOrigin) -> Self {
+        Self {
+            instance: instance.to_string(),
+            socket: dir.join(format!("{instance}.sock")),
+            lock: dir.join(format!("{instance}.lock")),
+            pid: dir.join(format!("{instance}.pid")),
+            log: dir.join(format!("{instance}.log")),
+            dir,
+            origin,
+        }
+    }
+
+    /// Create and validate the runtime directory.
+    pub fn ensure_dir(&self) -> Result<(), ApiError> {
+        ensure_runtime_dir(&self.dir, self.origin)
+    }
+}
+
+pub fn history_root(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".agent-terminal").join("snapshots")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use super::*;
+    use agent_terminal_core::error::ErrorCode;
     use std::sync::Mutex;
 
-    use crate::daemon::paths::{
-        get_pid_path, get_session, get_socket_dir, get_socket_path, resolve_socket_dir,
-        sanitize_session_name, SESSION_ENV_VAR, SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR,
-    };
-
-    // Mutex to serialize tests that manipulate environment variables.
-    // Env var manipulation is inherently non-thread-safe, so tests must run serially.
+    // Serialises tests that manipulate environment variables.
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
-    // Helper to save and restore env vars during tests.
-    // Also holds the mutex guard to ensure serialized access.
     struct EnvGuard {
         vars: Vec<(String, Option<String>)>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -149,306 +193,156 @@ mod tests {
 
     impl EnvGuard {
         fn new(var_names: &[&str]) -> Self {
-            // Lock first to prevent races. If a prior test panicked while holding the
-            // mutex, recover the guard so subsequent runs can still proceed.
             let lock = ENV_MUTEX
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let vars = var_names
                 .iter()
-                .map(|name| (name.to_string(), std::env::var(name).ok()))
+                .map(|name| (name.to_string(), env::var(name).ok()))
                 .collect();
             Self { vars, _lock: lock }
+        }
+
+        fn set(&self, name: &str, value: Option<&str>) {
+            // SAFETY: ENV_MUTEX is held for the guard's lifetime.
+            unsafe {
+                match value {
+                    Some(v) => env::set_var(name, v),
+                    None => env::remove_var(name),
+                }
+            }
         }
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for (name, value) in &self.vars {
-                // SAFETY: We hold ENV_MUTEX, so no other test thread is modifying env vars.
-                unsafe {
-                    match value {
-                        Some(v) => std::env::set_var(name, v),
-                        None => std::env::remove_var(name),
-                    }
-                }
+                self.set(name, value.as_deref());
             }
-            // _lock is dropped here, releasing the mutex.
+        }
+    }
+
+    const DIR_VARS: [&str; 3] = [SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR, TMPDIR_ENV_VAR];
+
+    #[test]
+    fn instance_defaults_and_env_and_flag() {
+        let g = EnvGuard::new(&[INSTANCE_ENV_VAR]);
+        g.set(INSTANCE_ENV_VAR, None);
+        assert_eq!(resolve_instance(None).unwrap(), "default");
+        g.set(INSTANCE_ENV_VAR, Some("from-env"));
+        assert_eq!(resolve_instance(None).unwrap(), "from-env");
+        assert_eq!(resolve_instance(Some("flag_1")).unwrap(), "flag_1");
+    }
+
+    #[test]
+    fn invalid_instance_names_are_errors_not_default() {
+        for bad in [
+            "",
+            " ",
+            "-x",
+            "--x",
+            "..",
+            "a/b",
+            "../../etc/passwd",
+            "a b",
+            "a\0b",
+            "$(whoami)",
+            &"x".repeat(65),
+        ] {
+            let err = validate_instance_name(bad).expect_err(bad);
+            assert_eq!(err.code, ErrorCode::InvalidInput, "{bad:?}");
+        }
+        let g = EnvGuard::new(&[INSTANCE_ENV_VAR]);
+        g.set(INSTANCE_ENV_VAR, Some("../evil"));
+        assert!(resolve_instance(None).is_err());
+    }
+
+    #[test]
+    fn valid_instance_names() {
+        for good in ["default", "a", "My-inst_2", "_x", &"x".repeat(64)] {
+            validate_instance_name(good).expect(good);
         }
     }
 
     #[test]
-    fn test_get_session_default() {
-        let _guard = EnvGuard::new(&[SESSION_ENV_VAR]);
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe { std::env::remove_var(SESSION_ENV_VAR) };
-
-        assert_eq!(get_session(), "default");
-    }
-
-    #[test]
-    fn test_get_session_custom() {
-        let _guard = EnvGuard::new(&[SESSION_ENV_VAR]);
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe { std::env::set_var(SESSION_ENV_VAR, "my-session") };
-
-        assert_eq!(get_session(), "my-session");
-    }
-
-    #[test]
-    fn test_get_socket_dir_explicit_override_takes_precedence() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/custom/socket/path");
-            std::env::set_var(XDG_RUNTIME_DIR_ENV_VAR, "/run/user/1000");
-        }
-
-        assert_eq!(get_socket_dir(), PathBuf::from("/custom/socket/path"));
-    }
-
-    #[test]
-    fn test_get_socket_dir_ignores_empty_override_and_uses_xdg() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "");
-            std::env::set_var(XDG_RUNTIME_DIR_ENV_VAR, "/run/user/1000");
-        }
-
+    fn runtime_dir_priority() {
+        let g = EnvGuard::new(&DIR_VARS);
+        g.set(SOCKET_DIR_ENV_VAR, Some("/custom"));
+        g.set(XDG_RUNTIME_DIR_ENV_VAR, Some("/run/user/1000"));
         assert_eq!(
-            get_socket_dir(),
-            PathBuf::from("/run/user/1000/agent-terminal")
+            resolve_runtime_dir(),
+            (PathBuf::from("/custom"), DirOrigin::UserSupplied)
+        );
+
+        g.set(SOCKET_DIR_ENV_VAR, Some(""));
+        assert_eq!(
+            resolve_runtime_dir(),
+            (
+                PathBuf::from("/run/user/1000/agent-terminal"),
+                DirOrigin::Owned
+            )
+        );
+
+        g.set(XDG_RUNTIME_DIR_ENV_VAR, None);
+        g.set(TMPDIR_ENV_VAR, Some("/var/tmpx"));
+        let uid = current_uid();
+        assert_eq!(
+            resolve_runtime_dir().0,
+            PathBuf::from(format!("/var/tmpx/agent-terminal-{uid}"))
+        );
+
+        g.set(TMPDIR_ENV_VAR, None);
+        assert_eq!(
+            resolve_runtime_dir().0,
+            PathBuf::from(format!("/tmp/agent-terminal-{uid}"))
         );
     }
 
     #[test]
-    fn test_get_socket_dir_xdg_runtime() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
+    fn instance_file_names() {
+        let p = RuntimePaths::in_dir("work", PathBuf::from("/r"), DirOrigin::Owned);
+        assert_eq!(p.socket, PathBuf::from("/r/work.sock"));
+        assert_eq!(p.lock, PathBuf::from("/r/work.lock"));
+        assert_eq!(p.pid, PathBuf::from("/r/work.pid"));
+        assert_eq!(p.log, PathBuf::from("/r/work.log"));
+    }
 
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::remove_var(SOCKET_DIR_ENV_VAR);
-            std::env::set_var(XDG_RUNTIME_DIR_ENV_VAR, "/run/user/1000");
-        }
+    #[test]
+    fn owned_dir_is_created_0700_and_tightened() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("a/b");
+        ensure_runtime_dir(&dir, DirOrigin::Owned).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700);
 
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_runtime_dir(&dir, DirOrigin::Owned).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn user_supplied_dir_is_not_chmodded() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_runtime_dir(base.path(), DirOrigin::UserSupplied).unwrap();
         assert_eq!(
-            get_socket_dir(),
-            PathBuf::from("/run/user/1000/agent-terminal")
+            std::fs::metadata(base.path()).unwrap().mode() & 0o777,
+            0o750
         );
     }
 
     #[test]
-    fn test_get_socket_dir_ignores_empty_xdg_and_uses_home() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
+    fn symlinked_or_non_dir_runtime_dir_is_rejected() {
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = ensure_runtime_dir(&link, DirOrigin::Owned).unwrap_err();
+        assert!(err.message.contains("symlink"), "{err}");
 
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::remove_var(SOCKET_DIR_ENV_VAR);
-            std::env::set_var(XDG_RUNTIME_DIR_ENV_VAR, "");
-        }
-
-        let result = get_socket_dir();
-        assert!(result.to_string_lossy().ends_with(".agent-terminal"));
-    }
-
-    #[test]
-    fn test_get_socket_dir_home_fallback() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::remove_var(SOCKET_DIR_ENV_VAR);
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        let result = get_socket_dir();
-        assert!(result.to_string_lossy().ends_with(".agent-terminal"));
-    }
-
-    #[test]
-    fn test_resolve_socket_dir_uses_temp_dir_last_resort() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::remove_var(SOCKET_DIR_ENV_VAR);
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            resolve_socket_dir(None, PathBuf::from("/tmp/runtime-fallback")),
-            PathBuf::from("/tmp/runtime-fallback/agent-terminal")
-        );
-    }
-
-    #[test]
-    fn test_get_socket_path_default_session() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, SESSION_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/tmp/test");
-            std::env::remove_var(SESSION_ENV_VAR);
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            get_socket_path(None),
-            PathBuf::from("/tmp/test/default.sock")
-        );
-    }
-
-    #[test]
-    fn test_get_socket_path_custom_session() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, SESSION_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/tmp/test");
-            std::env::remove_var(SESSION_ENV_VAR);
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            get_socket_path(Some("my-session")),
-            PathBuf::from("/tmp/test/my-session.sock")
-        );
-    }
-
-    #[test]
-    fn test_get_pid_path_custom_session() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, SESSION_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/tmp/test");
-            std::env::remove_var(SESSION_ENV_VAR);
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            get_pid_path(Some("my-session")),
-            PathBuf::from("/tmp/test/my-session.pid")
-        );
-    }
-
-    #[test]
-    fn test_socket_path_sanitizes_empty_env_session() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, SESSION_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/tmp/test");
-            std::env::set_var(SESSION_ENV_VAR, "");
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            get_socket_path(None),
-            PathBuf::from("/tmp/test/default.sock")
-        );
-    }
-
-    #[test]
-    fn test_socket_path_sanitizes_traversal_session_from_env() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, SESSION_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/tmp/test");
-            std::env::set_var(SESSION_ENV_VAR, "../../../etc/passwd");
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            get_socket_path(None),
-            PathBuf::from("/tmp/test/default.sock")
-        );
-    }
-
-    #[test]
-    fn test_pid_path_sanitizes_traversal_session_argument() {
-        let _guard = EnvGuard::new(&[SOCKET_DIR_ENV_VAR, SESSION_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR]);
-
-        // SAFETY: We hold ENV_MUTEX via _guard.
-        unsafe {
-            std::env::set_var(SOCKET_DIR_ENV_VAR, "/tmp/test");
-            std::env::remove_var(SESSION_ENV_VAR);
-            std::env::remove_var(XDG_RUNTIME_DIR_ENV_VAR);
-        }
-
-        assert_eq!(
-            get_pid_path(Some("../../../etc/passwd")),
-            PathBuf::from("/tmp/test/default.pid")
-        );
-    }
-
-    #[test]
-    fn test_sanitize_valid_names() {
-        // Simple alphanumeric.
-        assert_eq!(sanitize_session_name("default"), "default");
-        assert_eq!(sanitize_session_name("session1"), "session1");
-        assert_eq!(sanitize_session_name("MySession"), "MySession");
-
-        // With hyphens and underscores.
-        assert_eq!(sanitize_session_name("my-session"), "my-session");
-        assert_eq!(sanitize_session_name("my_session"), "my_session");
-        assert_eq!(sanitize_session_name("my-session_123"), "my-session_123");
-
-        // Underscores at start are fine.
-        assert_eq!(sanitize_session_name("_private"), "_private");
-    }
-
-    #[test]
-    fn test_sanitize_path_traversal_attacks() {
-        // Classic path traversal.
-        assert_eq!(sanitize_session_name("../../../etc/passwd"), "default");
-        assert_eq!(sanitize_session_name(".."), "default");
-        assert_eq!(sanitize_session_name("foo/../bar"), "default");
-
-        // Sneaky variants.
-        assert_eq!(sanitize_session_name("foo/bar"), "default");
-        assert_eq!(sanitize_session_name("/etc/passwd"), "default");
-        assert_eq!(sanitize_session_name("..\\..\\windows"), "default");
-    }
-
-    #[test]
-    fn test_sanitize_empty_and_whitespace() {
-        assert_eq!(sanitize_session_name(""), "default");
-        assert_eq!(sanitize_session_name(" "), "default");
-        assert_eq!(sanitize_session_name("  "), "default");
-        assert_eq!(sanitize_session_name("\t"), "default");
-        assert_eq!(sanitize_session_name("\n"), "default");
-    }
-
-    #[test]
-    fn test_sanitize_hyphen_at_start() {
-        // Hyphens at start could be interpreted as CLI options.
-        assert_eq!(sanitize_session_name("-session"), "default");
-        assert_eq!(sanitize_session_name("--session"), "default");
-        assert_eq!(sanitize_session_name("-"), "default");
-    }
-
-    #[test]
-    fn test_sanitize_special_characters() {
-        assert_eq!(sanitize_session_name("session!"), "default");
-        assert_eq!(sanitize_session_name("session@home"), "default");
-        assert_eq!(sanitize_session_name("session#1"), "default");
-        assert_eq!(sanitize_session_name("session$var"), "default");
-        assert_eq!(sanitize_session_name("session%20"), "default");
-        assert_eq!(sanitize_session_name("session&more"), "default");
-        assert_eq!(sanitize_session_name("session;rm -rf"), "default");
-        assert_eq!(sanitize_session_name("session|cat"), "default");
-        assert_eq!(sanitize_session_name("session`id`"), "default");
-        assert_eq!(sanitize_session_name("$(whoami)"), "default");
-    }
-
-    #[test]
-    fn test_sanitize_null_bytes() {
-        assert_eq!(sanitize_session_name("session\0evil"), "default");
-        assert_eq!(sanitize_session_name("\0"), "default");
+        let file = base.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(ensure_runtime_dir(&file, DirOrigin::UserSupplied).is_err());
     }
 }

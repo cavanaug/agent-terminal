@@ -1,6 +1,6 @@
 use super::*;
 use crate::daemon::history::{history_session_dir_name, SavedSnapshotRecord};
-use agent_terminal_core::protocol::Command;
+use agent_terminal_core::protocol::{Command, PROTOCOL_VERSION};
 use agent_terminal_core::snapshot::{CursorState, RowEntry, ScreenState, TerminalSize};
 use chrono::Utc;
 use std::time::Duration;
@@ -38,6 +38,7 @@ async fn test_daemon_accepts_and_responds() {
 
     // Send a request
     let request = Request {
+        v: PROTOCOL_VERSION,
         id: "test-1".to_string(),
         command: Command::ListSessions,
     };
@@ -125,11 +126,13 @@ async fn snapshot_json_auto_saves_into_workspace_history() {
     let mut reader = BufReader::new(reader);
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-history".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "persist me".to_string()],
             session_name: Some("persist-test".to_string()),
             cwd: Some(workspace.path().display().to_string()),
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -152,6 +155,7 @@ async fn snapshot_json_auto_saves_into_workspace_history() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let snapshot_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-history".to_string(),
         command: Command::Snapshot {
             session: Some("persist-test".to_string()),
@@ -214,11 +218,13 @@ async fn spawn_workspace_override_binds_history_to_explicit_workspace() {
     let mut reader = BufReader::new(reader);
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-explicit-workspace".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "persist override".to_string()],
             session_name: Some("override-test".to_string()),
             cwd: Some(cwd_workspace.path().display().to_string()),
+            env: vec![],
             workspace: Some(explicit_workspace.path().display().to_string()),
             term: "xterm-256color".into(),
             colorterm: None,
@@ -249,6 +255,7 @@ async fn spawn_workspace_override_binds_history_to_explicit_workspace() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let snapshot_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-explicit-workspace".to_string(),
         command: Command::Snapshot {
             session: Some("override-test".to_string()),
@@ -316,11 +323,13 @@ async fn snapshot_ansi_auto_saves_into_workspace_history() {
     let mut reader = BufReader::new(reader);
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-ansi-history".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "ansi persist me".to_string()],
             session_name: Some("ansi-persist-test".to_string()),
             cwd: Some(workspace.path().display().to_string()),
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -343,6 +352,7 @@ async fn snapshot_ansi_auto_saves_into_workspace_history() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let snapshot_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-ansi-history".to_string(),
         command: Command::Snapshot {
             session: Some("ansi-persist-test".to_string()),
@@ -411,11 +421,13 @@ async fn snapshot_ansi_dedupes_identical_and_persists_changed_snapshots() {
     let mut reader = BufReader::new(reader);
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-ansi-dedupe".to_string(),
         command: Command::Spawn {
             command: vec!["cat".to_string()],
             session_name: Some("ansi-dedupe-test".to_string()),
             cwd: Some(workspace.path().display().to_string()),
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -437,6 +449,7 @@ async fn snapshot_ansi_dedupes_identical_and_persists_changed_snapshots() {
         .expect("spawn read");
 
     let snapshot_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-ansi-dedupe-1".to_string(),
         command: Command::Snapshot {
             session: Some("ansi-dedupe-test".to_string()),
@@ -451,6 +464,7 @@ async fn snapshot_ansi_dedupes_identical_and_persists_changed_snapshots() {
 
     for snapshot_id in ["snap-ansi-dedupe-1", "snap-ansi-dedupe-2"] {
         let request = Request {
+            v: PROTOCOL_VERSION,
             id: snapshot_id.to_string(),
             command: snapshot_request.command.clone(),
         };
@@ -482,6 +496,7 @@ async fn snapshot_ansi_dedupes_identical_and_persists_changed_snapshots() {
     );
 
     let type_request = Request {
+        v: PROTOCOL_VERSION,
         id: "type-ansi-dedupe".to_string(),
         command: Command::Type {
             text: "changed\n".to_string(),
@@ -503,6 +518,7 @@ async fn snapshot_ansi_dedupes_identical_and_persists_changed_snapshots() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let changed_snapshot_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-ansi-dedupe-3".to_string(),
         command: snapshot_request.command,
     };
@@ -555,11 +571,13 @@ async fn diff_snapshot_returns_no_baseline_for_first_saved_snapshot() {
     let mut response_line = String::new();
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-diff-no-baseline".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "baseline me".to_string()],
             session_name: Some("diff-shell".to_string()),
             cwd: Some(workspace.path().display().to_string()),
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -582,6 +600,7 @@ async fn diff_snapshot_returns_no_baseline_for_first_saved_snapshot() {
     response_line.clear();
 
     let diff_request = Request {
+        v: PROTOCOL_VERSION,
         id: "diff-no-baseline".to_string(),
         command: Command::DiffSnapshot {
             session: Some("diff-shell".to_string()),
@@ -638,6 +657,7 @@ async fn diff_snapshot_compares_against_previous_saved_snapshot() {
     let mut response_line = String::new();
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-diff-changed".to_string(),
         command: Command::Spawn {
             command: vec![
@@ -650,6 +670,7 @@ async fn diff_snapshot_compares_against_previous_saved_snapshot() {
             ],
             session_name: Some("diff-shell".to_string()),
             cwd: Some(workspace.path().display().to_string()),
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -672,6 +693,7 @@ async fn diff_snapshot_compares_against_previous_saved_snapshot() {
     response_line.clear();
 
     let snapshot_request = Request {
+        v: PROTOCOL_VERSION,
         id: "baseline-snapshot".to_string(),
         command: Command::Snapshot {
             session: Some("diff-shell".to_string()),
@@ -696,6 +718,7 @@ async fn diff_snapshot_compares_against_previous_saved_snapshot() {
 
     response_line.clear();
     let type_request = Request {
+        v: PROTOCOL_VERSION,
         id: "type-change".to_string(),
         command: Command::Type {
             text: "printf 'after diff\\n'".to_string(),
@@ -715,6 +738,7 @@ async fn diff_snapshot_compares_against_previous_saved_snapshot() {
 
     response_line.clear();
     let key_request = Request {
+        v: PROTOCOL_VERSION,
         id: "press-enter".to_string(),
         command: Command::Key {
             key: "Enter".to_string(),
@@ -737,6 +761,7 @@ async fn diff_snapshot_compares_against_previous_saved_snapshot() {
     response_line.clear();
 
     let diff_request = Request {
+        v: PROTOCOL_VERSION,
         id: "diff-changed".to_string(),
         command: Command::DiffSnapshot {
             session: Some("diff-shell".to_string()),
@@ -863,6 +888,7 @@ async fn diff_snapshot_file_to_file_mode_does_not_require_live_session() {
     let mut response_line = String::new();
 
     let diff_request = Request {
+        v: PROTOCOL_VERSION,
         id: "diff-files".to_string(),
         command: Command::DiffSnapshot {
             session: None,
@@ -926,11 +952,13 @@ async fn test_spawn_and_snapshot() {
 
     // Spawn a session running echo
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-1".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "hello from test".to_string()],
             session_name: Some("test-snap".to_string()),
             cwd: None,
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -962,6 +990,7 @@ async fn test_spawn_and_snapshot() {
 
     // Take a snapshot
     let snap_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-1".to_string(),
         command: Command::Snapshot {
             session: Some("test-snap".to_string()),
@@ -1039,11 +1068,13 @@ async fn test_snapshot_full_format() {
 
     // Spawn a session
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-1".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "full format test".to_string()],
             session_name: Some("full-test".to_string()),
             cwd: None,
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -1069,6 +1100,7 @@ async fn test_snapshot_full_format() {
 
     // Request snapshot with Full format
     let snap_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-full".to_string(),
         command: Command::Snapshot {
             session: Some("full-test".to_string()),
@@ -1166,11 +1198,13 @@ async fn test_wait_for_plain_text() {
 
     // Spawn a session that outputs text
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-1".to_string(),
         command: Command::Spawn {
             command: vec!["echo".to_string(), "hello world marker".to_string()],
             session_name: Some("waitfor-test".to_string()),
             cwd: None,
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -1197,6 +1231,7 @@ async fn test_wait_for_plain_text() {
 
     // Wait for the text
     let wait_request = Request {
+        v: PROTOCOL_VERSION,
         id: "wait-1".to_string(),
         command: Command::WaitFor {
             pattern: "marker".to_string(),
@@ -1265,11 +1300,13 @@ async fn test_snapshot_await_change_detects_update() {
 
     // Spawn cat (echoes input)
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-1".to_string(),
         command: Command::Spawn {
             command: vec!["cat".to_string()],
             session_name: Some("await-test".to_string()),
             cwd: None,
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -1295,6 +1332,7 @@ async fn test_snapshot_await_change_detects_update() {
 
     // Take baseline snapshot to get initial hash
     let snap_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-baseline".to_string(),
         command: Command::Snapshot {
             session: Some("await-test".to_string()),
@@ -1331,6 +1369,7 @@ async fn test_snapshot_await_change_detects_update() {
 
     // Type something to change the screen
     let type_request = Request {
+        v: PROTOCOL_VERSION,
         id: "type-1".to_string(),
         command: Command::Type {
             text: "hello".to_string(),
@@ -1351,6 +1390,7 @@ async fn test_snapshot_await_change_detects_update() {
     // Request snapshot with await_change - should detect the change
     let start = std::time::Instant::now();
     let await_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-await".to_string(),
         command: Command::Snapshot {
             session: Some("await-test".to_string()),
@@ -1437,11 +1477,13 @@ async fn test_snapshot_await_change_times_out_without_change() {
     let mut reader = BufReader::new(reader);
 
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-await-timeout".to_string(),
         command: Command::Spawn {
             command: vec!["cat".to_string()],
             session_name: Some("await-timeout-test".to_string()),
             cwd: None,
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -1466,6 +1508,7 @@ async fn test_snapshot_await_change_times_out_without_change() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let baseline_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-await-timeout-baseline".to_string(),
         command: Command::Snapshot {
             session: Some("await-timeout-test".to_string()),
@@ -1499,6 +1542,7 @@ async fn test_snapshot_await_change_times_out_without_change() {
     };
 
     let await_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-await-timeout".to_string(),
         command: Command::Snapshot {
             session: Some("await-timeout-test".to_string()),
@@ -1569,11 +1613,13 @@ async fn test_spawn_with_invalid_cwd_fails() {
 
     // Try to spawn with nonexistent cwd
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-bad-cwd".to_string(),
         command: Command::Spawn {
             command: vec!["pwd".to_string()],
             session_name: Some("bad-cwd-test".to_string()),
             cwd: Some("/nonexistent/path/that/does/not/exist".to_string()),
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -1647,6 +1693,7 @@ async fn test_snapshot_with_elements() {
     // - [OK] and [Cancel] → Buttons (bracket pattern, confidence 0.8)
     // - [x] and [ ] → Toggles (checkbox pattern, confidence 1.0)
     let spawn_request = Request {
+        v: PROTOCOL_VERSION,
         id: "spawn-elem".to_string(),
         command: Command::Spawn {
             command: vec![
@@ -1655,6 +1702,7 @@ async fn test_snapshot_with_elements() {
             ],
             session_name: Some("elem-test".to_string()),
             cwd: None,
+            env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
             colorterm: None,
@@ -1681,6 +1729,7 @@ async fn test_snapshot_with_elements() {
 
     // Request snapshot with Full format (includes elements)
     let snap_request = Request {
+        v: PROTOCOL_VERSION,
         id: "snap-elem".to_string(),
         command: Command::Snapshot {
             session: Some("elem-test".to_string()),
@@ -1796,4 +1845,112 @@ async fn test_snapshot_with_elements() {
 
     server_handle.abort();
     let _ = std::fs::remove_file(&socket_path);
+}
+
+async fn roundtrip(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    raw: &str,
+) -> Response {
+    writer.write_all(raw.as_bytes()).await.unwrap();
+    writer.write_all(b"\n").await.unwrap();
+    let mut line = String::new();
+    timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("response timeout")
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn hello_is_always_answered_and_old_versions_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("v.sock");
+    let server = DaemonServer::bind_to(socket_path.clone(), socket_path.with_extension("pid"))
+        .await
+        .unwrap();
+    let stop = server.shutdown_signal();
+    let handle = tokio::spawn(async move { server.run().await });
+
+    let (r, mut w) = UnixStream::connect(&socket_path)
+        .await
+        .unwrap()
+        .into_split();
+    let mut r = BufReader::new(r);
+
+    let hello = roundtrip(&mut r, &mut w, r#"{"id":"h","command":{"action":"hello"}}"#).await;
+    match hello.data {
+        Some(ResponseData::Hello {
+            protocol,
+            sessions,
+            running,
+            pid,
+            ..
+        }) => {
+            assert_eq!(protocol, PROTOCOL_VERSION);
+            assert_eq!((sessions, running), (0, 0));
+            assert_eq!(pid, std::process::id());
+        }
+        other => panic!("expected hello, got {other:?}"),
+    }
+
+    let old = roundtrip(
+        &mut r,
+        &mut w,
+        r#"{"id":"o","command":{"action":"list_sessions"}}"#,
+    )
+    .await;
+    assert!(!old.success);
+    assert_eq!(
+        old.error.unwrap().code,
+        agent_terminal_core::error::ErrorCode::ProtocolMismatch
+    );
+
+    let current = roundtrip(
+        &mut r,
+        &mut w,
+        r#"{"v":1,"id":"c","command":{"action":"list_sessions"}}"#,
+    )
+    .await;
+    assert!(current.success);
+
+    stop.trigger();
+    timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("idle connection must not block shutdown")
+        .unwrap()
+        .unwrap();
+    assert!(!socket_path.exists());
+}
+
+#[tokio::test]
+async fn second_daemon_on_same_socket_reports_already_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("lock.sock");
+    let pid_path = socket_path.with_extension("pid");
+    let first = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+        .await
+        .unwrap();
+    let err = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+        .await
+        .err()
+        .expect("second bind must fail");
+    assert!(err.downcast_ref::<AlreadyRunning>().is_some(), "{err:#}");
+    assert!(socket_path.exists(), "loser must not delete the socket");
+    drop(first);
+    assert!(!socket_path.exists());
+    // Lock released: a new daemon can take over, replacing no live socket.
+    let third = DaemonServer::bind_to(socket_path.clone(), pid_path).await;
+    assert!(third.is_ok());
+}
+
+#[tokio::test]
+async fn stale_socket_is_replaced_while_holding_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket_path).unwrap());
+    assert!(socket_path.exists());
+    let server =
+        DaemonServer::bind_to(socket_path.clone(), socket_path.with_extension("pid")).await;
+    assert!(server.is_ok());
 }

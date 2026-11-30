@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::diff::{
@@ -11,151 +10,88 @@ use agent_terminal_core::format::RenderFeatures;
 use agent_terminal_core::protocol::SnapshotFormat;
 use agent_terminal_core::snapshot::{CursorState, ScreenState, TerminalSize};
 use chrono::Utc;
+use tokio::sync::watch;
 
 use crate::daemon::history::{
     LoadedSnapshot, SavedSnapshotRecord, SavedSnapshotRef, SnapshotHistory,
 };
 use crate::daemon::paths;
 use crate::daemon::session::{
-    SessionId, SessionManager, SessionMetadata, SnapshotData, SnapshotOptions,
+    next_change, SessionId, SessionManager, SessionMetadata, SessionStatus, SnapshotData,
+    SnapshotOptions,
 };
 use crate::daemon::workspace::{detect_git_root, resolve_workspace, ResolvedWorkspace};
 
-const SNAPSHOT_POLL_INTERVAL_MS: u64 = 50;
 const DEFAULT_HISTORY_RETENTION: usize = 100;
 
 pub trait SnapshotSessionStore: Send + Sync {
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>>;
+    fn resolve_session(
+        &self,
+        requested: Option<&str>,
+    ) -> impl Future<Output = Result<SessionId, ApiError>> + Send;
 
-    fn session_metadata<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionMetadata, ApiError>> + Send + 'a>>;
+    fn session_metadata(
+        &self,
+        session_id: &SessionId,
+    ) -> impl Future<Output = Result<SessionMetadata, ApiError>> + Send;
 
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
+    fn get_snapshot_data_with_options(
+        &self,
+        session_id: &SessionId,
         options: SnapshotOptions,
         render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>>;
+    ) -> impl Future<Output = Result<SnapshotData, ApiError>> + Send;
 
     fn next_snapshot_id(&self) -> u64;
+
+    /// Change-generation receiver for the session.
+    fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError>;
+
+    /// Current lifecycle status of the session.
+    fn status(&self, session_id: &SessionId) -> Result<SessionStatus, ApiError>;
 }
 
 impl SnapshotSessionStore for SessionManager {
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::resolve_session(self, requested).await })
+    async fn resolve_session(&self, requested: Option<&str>) -> Result<SessionId, ApiError> {
+        self.resolve_id(requested)
     }
 
-    fn session_metadata<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionMetadata, ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::session_metadata(self, session_id).await })
+    async fn session_metadata(&self, session_id: &SessionId) -> Result<SessionMetadata, ApiError> {
+        SessionManager::session_metadata(self, session_id)
     }
 
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
+    async fn get_snapshot_data_with_options(
+        &self,
+        session_id: &SessionId,
         options: SnapshotOptions,
         render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-        Box::pin(async move {
-            SessionManager::get_snapshot_data_with_options(
-                self,
-                session_id,
-                options,
-                render_features,
-            )
-            .await
-        })
+    ) -> Result<SnapshotData, ApiError> {
+        SessionManager::get_snapshot_data_with_options(self, session_id, options, render_features)
     }
 
     fn next_snapshot_id(&self) -> u64 {
         SessionManager::next_snapshot_id(self)
     }
-}
 
-impl<T> SnapshotSessionStore for std::sync::Arc<T>
-where
-    T: SnapshotSessionStore,
-{
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        (**self).resolve_session(requested)
+    fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
+        SessionManager::subscribe(self, session_id)
     }
 
-    fn session_metadata<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionMetadata, ApiError>> + Send + 'a>> {
-        (**self).session_metadata(session_id)
-    }
-
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        options: SnapshotOptions,
-        render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-        (**self).get_snapshot_data_with_options(session_id, options, render_features)
-    }
-
-    fn next_snapshot_id(&self) -> u64 {
-        (**self).next_snapshot_id()
+    fn status(&self, session_id: &SessionId) -> Result<SessionStatus, ApiError> {
+        SessionManager::status(self, session_id)
     }
 }
 
-impl<T> SnapshotSessionStore for &T
-where
-    T: SnapshotSessionStore + ?Sized,
-{
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        (**self).resolve_session(requested)
-    }
-
-    fn session_metadata<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionMetadata, ApiError>> + Send + 'a>> {
-        (**self).session_metadata(session_id)
-    }
-
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        options: SnapshotOptions,
-        render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-        (**self).get_snapshot_data_with_options(session_id, options, render_features)
-    }
-
-    fn next_snapshot_id(&self) -> u64 {
-        (**self).next_snapshot_id()
-    }
-}
-
-pub struct SnapshotService<S> {
-    pub(crate) sessions: S,
+pub struct SnapshotService<'a, S> {
+    sessions: &'a S,
     history_retention: usize,
 }
 
-impl<S> SnapshotService<S>
+impl<'a, S> SnapshotService<'a, S>
 where
     S: SnapshotSessionStore,
 {
-    pub fn new(sessions: S) -> Self {
+    pub fn new(sessions: &'a S) -> Self {
         Self {
             sessions,
             history_retention: DEFAULT_HISTORY_RETENTION,
@@ -267,28 +203,36 @@ where
         Ok(diff)
     }
 
+    /// Optionally block until the screen hash differs from `await_change`,
+    /// then until it has been stable for `settle_ms`. Event-driven on the
+    /// session's change notifications (plus a safety tick).
     async fn wait_for_snapshot(
         &self,
         session_id: &SessionId,
         request: &CaptureSnapshotRequest,
     ) -> Result<(), ApiError> {
-        let timeout = Duration::from_millis(request.timeout_ms);
-        let settle = Duration::from_millis(if request.settle_ms > 0 {
-            request.settle_ms.max(SNAPSHOT_POLL_INTERVAL_MS)
-        } else {
-            0
-        });
-        let poll_interval = Duration::from_millis(SNAPSHOT_POLL_INTERVAL_MS);
-        let poll_options = SnapshotOptions {
-            with_content_hash: true,
-            ..SnapshotOptions::default()
-        };
-        let start = Instant::now();
+        if request.await_change.is_none() && request.settle_ms == 0 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        let settle = Duration::from_millis(request.settle_ms);
+        let mut changes = self.sessions.subscribe(session_id)?;
 
         if let Some(baseline_hash) = request.await_change {
             loop {
-                if start.elapsed() >= timeout {
-                    return Err(ApiError::command_failed_with_suggestion(
+                changes.borrow_and_update();
+                let status = self.sessions.status(session_id)?;
+                if self.content_hash(session_id).await? != Some(baseline_hash) {
+                    break;
+                }
+                if !status.is_running() {
+                    return Err(ApiError::session_exited(
+                        request.session.as_deref().unwrap_or("default"),
+                        format!("{}; the screen can no longer change", status.describe()),
+                    ));
+                }
+                if !next_change(&mut changes, deadline).await {
+                    return Err(ApiError::timeout(
                         format!(
                             "Timeout after {}ms waiting for screen to change from hash {}",
                             request.timeout_ms, baseline_hash
@@ -296,37 +240,20 @@ where
                         "Screen content did not change. The application may be idle or waiting for input.",
                     ));
                 }
-
-                let snapshot = self
-                    .sessions
-                    .get_snapshot_data_with_options(
-                        session_id,
-                        poll_options,
-                        RenderFeatures::text_only(),
-                    )
-                    .await?;
-                if snapshot.content_hash != Some(baseline_hash) {
-                    break;
-                }
-                tokio::time::sleep(poll_interval).await;
             }
         }
 
         if request.settle_ms > 0 {
-            let snapshot = self
-                .sessions
-                .get_snapshot_data_with_options(
-                    session_id,
-                    poll_options,
-                    RenderFeatures::text_only(),
-                )
-                .await?;
-            let mut last_hash = snapshot.content_hash;
+            let mut seen = *changes.borrow_and_update();
+            let mut last_hash = self.content_hash(session_id).await?;
             let mut stable_since = Instant::now();
-
             loop {
-                if start.elapsed() >= timeout {
-                    return Err(ApiError::command_failed_with_suggestion(
+                let stable_at = stable_since + settle;
+                if Instant::now() >= stable_at {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(ApiError::timeout(
                         format!(
                             "Timeout after {}ms waiting for screen to stabilize for {}ms (last hash: {:?})",
                             request.timeout_ms, request.settle_ms, last_hash
@@ -334,26 +261,34 @@ where
                         "Screen kept changing. Try increasing --timeout or --settle.",
                     ));
                 }
-
-                let snapshot = self
-                    .sessions
-                    .get_snapshot_data_with_options(
-                        session_id,
-                        poll_options,
-                        RenderFeatures::text_only(),
-                    )
-                    .await?;
-                if snapshot.content_hash != last_hash {
-                    last_hash = snapshot.content_hash;
-                    stable_since = Instant::now();
-                } else if stable_since.elapsed() >= settle {
-                    break;
+                // Sleep until the screen would count as settled, a change
+                // arrives, or the overall deadline - whichever is first.
+                next_change(&mut changes, stable_at.min(deadline)).await;
+                let generation = *changes.borrow_and_update();
+                if generation != seen {
+                    seen = generation;
+                    let hash = self.content_hash(session_id).await?;
+                    if hash != last_hash {
+                        last_hash = hash;
+                        stable_since = Instant::now();
+                    }
                 }
-                tokio::time::sleep(poll_interval).await;
             }
         }
 
         Ok(())
+    }
+
+    async fn content_hash(&self, session_id: &SessionId) -> Result<Option<u64>, ApiError> {
+        let options = SnapshotOptions {
+            with_content_hash: true,
+            ..SnapshotOptions::default()
+        };
+        Ok(self
+            .sessions
+            .get_snapshot_data_with_options(session_id, options, RenderFeatures::text_only())
+            .await?
+            .content_hash)
     }
 
     async fn capture_diff_screen_state(
@@ -522,6 +457,7 @@ mod tests {
         snapshots: Mutex<VecDeque<SnapshotData>>,
         next_snapshot_id: AtomicU64,
         requested_options: Mutex<Vec<SnapshotOptions>>,
+        changes: watch::Sender<u64>,
     }
 
     impl FakeSessions {
@@ -539,6 +475,7 @@ mod tests {
                 snapshots: Mutex::new(snapshots.into()),
                 next_snapshot_id: AtomicU64::new(1),
                 requested_options: Mutex::new(Vec::new()),
+                changes: watch::channel(0).0,
             }
         }
 
@@ -548,64 +485,47 @@ mod tests {
     }
 
     impl SnapshotSessionStore for FakeSessions {
-        fn resolve_session<'a>(
-            &'a self,
-            _requested: Option<&'a str>,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<SessionId, agent_terminal_core::error::ApiError>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move { Ok(self.metadata.id.clone()) })
+        async fn resolve_session(&self, _requested: Option<&str>) -> Result<SessionId, ApiError> {
+            Ok(self.metadata.id.clone())
         }
 
-        fn session_metadata<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<SessionMetadata, agent_terminal_core::error::ApiError>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move { Ok(self.metadata.clone()) })
+        async fn session_metadata(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<SessionMetadata, ApiError> {
+            Ok(self.metadata.clone())
         }
 
-        fn get_snapshot_data_with_options<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
+        async fn get_snapshot_data_with_options(
+            &self,
+            _session_id: &SessionId,
             options: SnapshotOptions,
             _render_features: RenderFeatures,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<SnapshotData, agent_terminal_core::error::ApiError>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async move {
-                self.requested_options
-                    .lock()
-                    .expect("options lock")
-                    .push(options);
-                self.snapshots
-                    .lock()
-                    .expect("snapshots lock")
-                    .pop_front()
-                    .ok_or_else(|| {
-                        agent_terminal_core::error::ApiError::internal("no fake snapshot available")
-                    })
-            })
+        ) -> Result<SnapshotData, ApiError> {
+            self.requested_options
+                .lock()
+                .expect("options lock")
+                .push(options);
+            let mut queue = self.snapshots.lock().expect("snapshots lock");
+            let next = queue
+                .pop_front()
+                .ok_or_else(|| ApiError::internal("no fake snapshot available"));
+            if !queue.is_empty() {
+                self.changes.send_modify(|g| *g += 1);
+            }
+            next
         }
 
         fn next_snapshot_id(&self) -> u64 {
             self.next_snapshot_id.fetch_add(1, Ordering::SeqCst)
+        }
+
+        fn subscribe(&self, _session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
+            Ok(self.changes.subscribe())
+        }
+
+        fn status(&self, _session_id: &SessionId) -> Result<SessionStatus, ApiError> {
+            Ok(SessionStatus::Running)
         }
     }
 
@@ -639,7 +559,7 @@ mod tests {
                 snapshot("after", 2),
             ],
         );
-        let service = SnapshotService::new(sessions);
+        let service = SnapshotService::new(&sessions);
 
         let captured = service
             .capture(CaptureSnapshotRequest {
@@ -664,7 +584,7 @@ mod tests {
             .path
             .starts_with(override_root.path().join(".agent-terminal/snapshots")));
 
-        let options = service.sessions.requested_options();
+        let options = sessions.requested_options();
         assert!(options[0].with_content_hash);
         assert!(!options[0].with_rows);
         assert!(options[2].with_rows);
@@ -675,7 +595,7 @@ mod tests {
     async fn diff_live_returns_no_baseline_after_saving_current_snapshot() {
         let root = tempdir().expect("root");
         let sessions = FakeSessions::new(root.path().to_path_buf(), vec![snapshot("current", 10)]);
-        let service = SnapshotService::new(sessions);
+        let service = SnapshotService::new(&sessions);
 
         let outcome = service
             .diff_live(LiveSnapshotDiffRequest {
@@ -701,10 +621,9 @@ mod tests {
     #[tokio::test]
     async fn diff_live_uses_explicit_baseline_file() {
         let root = tempdir().expect("root");
-        let service_for_baseline = SnapshotService::new(FakeSessions::new(
-            root.path().to_path_buf(),
-            vec![snapshot("before", 1)],
-        ));
+        let service_for_baseline_store =
+            FakeSessions::new(root.path().to_path_buf(), vec![snapshot("before", 1)]);
+        let service_for_baseline = SnapshotService::new(&service_for_baseline_store);
         let baseline = service_for_baseline
             .capture(CaptureSnapshotRequest {
                 session: Some("shell".to_string()),
@@ -718,10 +637,9 @@ mod tests {
             .await
             .expect("baseline capture");
 
-        let service = SnapshotService::new(FakeSessions::new(
-            root.path().to_path_buf(),
-            vec![snapshot("after", 2)],
-        ));
+        let service_store =
+            FakeSessions::new(root.path().to_path_buf(), vec![snapshot("after", 2)]);
+        let service = SnapshotService::new(&service_store);
         let outcome = service
             .diff_live(LiveSnapshotDiffRequest {
                 session: Some("shell".to_string()),
@@ -745,10 +663,9 @@ mod tests {
     #[tokio::test]
     async fn diff_saved_files_compares_two_saved_snapshots() {
         let root = tempdir().expect("root");
-        let before_service = SnapshotService::new(FakeSessions::new(
-            root.path().to_path_buf(),
-            vec![snapshot("before", 1)],
-        ));
+        let before_service_store =
+            FakeSessions::new(root.path().to_path_buf(), vec![snapshot("before", 1)]);
+        let before_service = SnapshotService::new(&before_service_store);
         let before = before_service
             .capture(CaptureSnapshotRequest {
                 session: Some("shell".to_string()),
@@ -762,10 +679,9 @@ mod tests {
             .await
             .expect("before capture");
 
-        let after_service = SnapshotService::new(FakeSessions::new(
-            root.path().to_path_buf(),
-            vec![snapshot("after", 2)],
-        ));
+        let after_service_store =
+            FakeSessions::new(root.path().to_path_buf(), vec![snapshot("after", 2)]);
+        let after_service = SnapshotService::new(&after_service_store);
         let after = after_service
             .capture(CaptureSnapshotRequest {
                 session: Some("shell".to_string()),

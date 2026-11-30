@@ -1,25 +1,67 @@
-//! Session manager for tracking active PTY sessions.
+//! Sessions: one PTY child process plus the actor threads that keep its
+//! terminal emulator current, and the manager that owns them.
+//!
+//! Each session runs three plain threads (never tokio workers):
+//! - **reader**: continuously reads the PTY master, feeds vt100 and the
+//!   [`TerminalScanner`], answers terminal queries, and bumps the change
+//!   generation. Nothing sits between the PTY and the emulator, so a child is
+//!   never stalled by an idle client.
+//! - **writer**: owns the PTY writer; serialises client input and query
+//!   replies so the reader never blocks on a full input buffer.
+//! - **waiter**: `waitpid`s the child (reaping it) and marks the session
+//!   [`SessionStatus::Exited`] once the reader has drained the final output.
+//!
+//! The screen lives in a `std::sync::Mutex` that is never held across an
+//! `.await`. The session map holds `Arc<Session>` behind a lock that is held
+//! only long enough to clone an `Arc` out.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, info};
+use portable_pty::{Child, MasterPty};
+use tokio::sync::{oneshot, watch};
+use tracing::{debug, info, warn};
 
 use agent_terminal_core::elements::classify::{detect, ClassifyContext};
 use agent_terminal_core::elements::segment::Cluster;
 use agent_terminal_core::elements::Element;
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::{build_rows, segment_grid, RenderFeatures};
-use agent_terminal_core::protocol::SessionInfo;
+use agent_terminal_core::protocol::{SessionInfo, SessionStatusKind};
 use agent_terminal_core::snapshot::{compute_content_hash, RowEntry};
 
-use crate::daemon::pty::{AsyncPtyHandle, PtySession, TermSize};
+use crate::daemon::modes::TerminalModes;
+use crate::daemon::pty::{self, ExitInfo, SpawnedPty, TermSize};
+use crate::daemon::query::TerminalScanner;
 use crate::daemon::terminal::TerminalEmulator;
 use crate::daemon::workspace::ResolvedWorkspace;
+
+/// Exited sessions are removed automatically this long after their process
+/// exits (or earlier by an explicit kill/close).
+pub const EXITED_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Safety tick for event-driven waits: conditions are re-checked at least this
+/// often even without a change notification.
+pub const SAFETY_TICK: Duration = Duration::from_millis(250);
+
+/// Maximum number of sessions (running + exited) to prevent resource exhaustion.
+const MAX_SESSIONS: usize = 100;
+
+/// PTY read buffer size.
+const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// How long the waiter gives the reader to drain final output after the child
+/// exits (a grandchild may keep the PTY open, so EOF is not guaranteed).
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a client input write may wait for the PTY to accept it.
+const WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the exited-session reaper runs.
+const REAPER_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SnapshotOptions {
@@ -64,7 +106,52 @@ impl From<&str> for SessionId {
     }
 }
 
-/// Snapshot data returned from `SessionManager::get_snapshot_data_with_options`.
+/// Lifecycle state of a session's process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStatus {
+    Running,
+    Exited {
+        code: Option<i32>,
+        signal: Option<String>,
+        at: DateTime<Utc>,
+    },
+}
+
+impl SessionStatus {
+    pub fn is_running(&self) -> bool {
+        matches!(self, SessionStatus::Running)
+    }
+
+    /// Human-readable exit description, e.g. `exit code 0` or `killed by SIGTERM`.
+    pub fn describe(&self) -> String {
+        match self {
+            SessionStatus::Running => "running".to_string(),
+            SessionStatus::Exited {
+                signal: Some(sig), ..
+            } => format!("killed by {}", sig),
+            SessionStatus::Exited { code: Some(c), .. } => format!("exit code {}", c),
+            SessionStatus::Exited { .. } => "exit status unknown".to_string(),
+        }
+    }
+}
+
+/// Everything needed to spawn a session.
+#[derive(Debug, Clone)]
+pub struct SpawnOptions {
+    pub command: Vec<String>,
+    /// Session name; `None` uses `default`.
+    pub name: Option<String>,
+    pub size: TermSize,
+    /// Absolute working directory for the child.
+    pub cwd: Option<String>,
+    /// Child environment as sent by the client (see [`child_env`]).
+    pub env: Vec<(String, String)>,
+    pub workspace: ResolvedWorkspace,
+    pub term: String,
+    pub colorterm: Option<String>,
+}
+
+/// Snapshot data returned from [`Session::snapshot_data`].
 pub struct SnapshotData {
     pub text: String,
     pub cursor_pos: (u16, u16),
@@ -83,29 +170,6 @@ pub struct SnapshotData {
     pub clusters: Option<Vec<Cluster>>,
 }
 
-/// An active PTY session.
-pub struct Session {
-    /// Unique session ID.
-    pub id: SessionId,
-    /// Optional human-readable name.
-    pub name: Option<String>,
-    /// Command that was spawned.
-    pub command: Vec<String>,
-    /// When the session was created.
-    pub created_at: DateTime<Utc>,
-    /// Terminal size.
-    pub size: TermSize,
-    /// TERM value advertised to the child process (e.g. "xterm-256color").
-    pub term: String,
-    /// Bound workspace for snapshot history and future diff resolution.
-    pub workspace: ResolvedWorkspace,
-    /// Async handle for PTY I/O.
-    pub pty: AsyncPtyHandle,
-    /// Terminal emulator tracking screen state.
-    /// Wrapped in Mutex for interior mutability (fed by PTY reader task).
-    pub terminal: Arc<Mutex<TerminalEmulator>>,
-}
-
 #[derive(Debug, Clone)]
 pub struct SessionMetadata {
     pub id: SessionId,
@@ -113,100 +177,564 @@ pub struct SessionMetadata {
     pub workspace: ResolvedWorkspace,
 }
 
+/// The single place the session screen hash is computed (used for
+/// `last_input_hash` and change waits). Swap for the core style-aware
+/// `screen_hash` when it lands.
+pub(crate) fn screen_hash(emulator: &TerminalEmulator) -> String {
+    format!("{:016x}", compute_content_hash(&emulator.get_text()))
+}
+
+/// Build the child's environment from the client-supplied `env`.
+///
+/// Drops `AGENT_TERMINAL_*`, `TERM` and `COLORTERM`, then sets `TERM` (and
+/// `COLORTERM` when given) from the spawn options. If the client sent no
+/// `PATH`, the daemon's `PATH` is used so the command can be resolved.
+pub fn child_env(
+    env: &[(String, String)],
+    term: &str,
+    colorterm: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = env
+        .iter()
+        .filter(|(k, _)| !k.starts_with("AGENT_TERMINAL_") && k != "TERM" && k != "COLORTERM")
+        .cloned()
+        .collect();
+    if !out.iter().any(|(k, _)| k == "PATH") {
+        let path =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+        out.push(("PATH".to_string(), path));
+    }
+    out.push(("TERM".to_string(), term.to_string()));
+    if let Some(ct) = colorterm {
+        out.push(("COLORTERM".to_string(), ct.to_string()));
+    }
+    out
+}
+
+/// Wait for the next change notification, the safety tick, or `deadline`,
+/// whichever comes first. Returns `false` once `deadline` has passed.
+pub async fn next_change(rx: &mut watch::Receiver<u64>, deadline: Instant) -> bool {
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let tick = (deadline - now).min(SAFETY_TICK);
+    match tokio::time::timeout(tick, rx.changed()).await {
+        Ok(Ok(())) | Err(_) => {}
+        // Sender gone: nothing will ever change again; fall back to ticking.
+        Ok(Err(_)) => tokio::time::sleep(tick).await,
+    }
+    true
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct Screen {
+    emulator: TerminalEmulator,
+    scanner: TerminalScanner,
+    size: TermSize,
+}
+
+/// State shared between the session handle and its actor threads.
+struct Shared {
+    screen: Mutex<Screen>,
+    generation: watch::Sender<u64>,
+    last_change_at: Mutex<Instant>,
+    status: Mutex<SessionStatus>,
+    last_input_hash: Mutex<Option<String>>,
+    reader_done: AtomicBool,
+    child_reaped: AtomicBool,
+}
+
+impl Shared {
+    fn bump(&self) {
+        *lock(&self.last_change_at) = Instant::now();
+        self.generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Feed program output into the emulator, answering queries in-stream.
+    fn ingest(&self, bytes: &[u8], writer: &std_mpsc::Sender<WriteJob>) {
+        let mut replies = Vec::new();
+        {
+            let mut screen = lock(&self.screen);
+            let found = screen.scanner.scan(bytes);
+            let mut pos = 0;
+            for q in found {
+                screen.emulator.feed(&bytes[pos..q.end]);
+                pos = q.end;
+                replies.push(q.query.reply(screen.emulator.cursor_position()));
+            }
+            screen.emulator.feed(&bytes[pos..]);
+        }
+        self.bump();
+        for reply in replies {
+            let _ = writer.send(WriteJob {
+                bytes: reply,
+                ack: None,
+            });
+        }
+    }
+
+    fn mark_exited(&self, exit: Option<ExitInfo>) {
+        let exit = exit.unwrap_or(ExitInfo {
+            code: None,
+            signal: None,
+        });
+        *lock(&self.status) = SessionStatus::Exited {
+            code: exit.code,
+            signal: exit.signal,
+            at: Utc::now(),
+        };
+        self.bump();
+    }
+}
+
+struct WriteJob {
+    bytes: Vec<u8>,
+    ack: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+/// A PTY session: a child process and its live terminal state.
+pub struct Session {
+    pub id: SessionId,
+    pub name: Option<String>,
+    pub command: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    /// TERM value advertised to the child process (e.g. "xterm-256color").
+    pub term: String,
+    /// Bound workspace for snapshot history and diff resolution.
+    pub workspace: ResolvedWorkspace,
+    pid: Option<u32>,
+    shared: Arc<Shared>,
+    /// Serialises client input so a multi-key write is atomic.
+    input: tokio::sync::Mutex<()>,
+    writer_tx: std_mpsc::Sender<WriteJob>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+}
+
 impl Session {
+    /// Spawn the child and start the session's actor threads.
+    pub fn spawn(id: SessionId, opts: SpawnOptions) -> Result<Arc<Session>, ApiError> {
+        let env = child_env(&opts.env, &opts.term, opts.colorterm.as_deref());
+        let SpawnedPty {
+            master,
+            child,
+            reader,
+            writer,
+            pid,
+        } = pty::spawn_pty(&opts.command, opts.size, opts.cwd.as_deref(), &env)
+            .map_err(|e| ApiError::spawn_failed(&opts.command, &format!("{e:#}")))?;
+
+        let (generation, _) = watch::channel(0u64);
+        let shared = Arc::new(Shared {
+            screen: Mutex::new(Screen {
+                emulator: TerminalEmulator::new(opts.size),
+                scanner: TerminalScanner::new(),
+                size: opts.size,
+            }),
+            generation,
+            last_change_at: Mutex::new(Instant::now()),
+            status: Mutex::new(SessionStatus::Running),
+            last_input_hash: Mutex::new(None),
+            reader_done: AtomicBool::new(false),
+            child_reaped: AtomicBool::new(false),
+        });
+
+        let (writer_tx, writer_rx) = std_mpsc::channel::<WriteJob>();
+        let tag = id.0.chars().take(8).collect::<String>();
+
+        spawn_thread(format!("pty-writer-{tag}"), move || {
+            writer_loop(writer, writer_rx)
+        })?;
+        {
+            let shared = shared.clone();
+            let replies = writer_tx.clone();
+            spawn_thread(format!("pty-reader-{tag}"), move || {
+                reader_loop(reader, &shared, &replies)
+            })?;
+        }
+        {
+            let shared = shared.clone();
+            spawn_thread(format!("pty-waiter-{tag}"), move || {
+                waiter_loop(child, pid, &shared)
+            })?;
+        }
+
+        Ok(Arc::new(Session {
+            id,
+            name: opts.name,
+            command: opts.command,
+            created_at: Utc::now(),
+            term: opts.term,
+            workspace: opts.workspace,
+            pid,
+            shared,
+            input: tokio::sync::Mutex::new(()),
+            writer_tx,
+            master: Mutex::new(master),
+        }))
+    }
+
+    /// Name if set, else the id.
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id.0)
+    }
+
+    /// Subscribe to the change generation (bumped after every output feed,
+    /// resize, and on exit).
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.generation.subscribe()
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        lock(&self.shared.status).clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        lock(&self.shared.status).is_running()
+    }
+
+    /// `SESSION_EXITED` unless the process is still running.
+    pub fn ensure_running(&self) -> Result<(), ApiError> {
+        let status = self.status();
+        if status.is_running() {
+            Ok(())
+        } else {
+            Err(ApiError::session_exited(
+                self.display_name(),
+                status.describe(),
+            ))
+        }
+    }
+
+    pub fn size(&self) -> TermSize {
+        lock(&self.shared.screen).size
+    }
+
+    /// The program's current terminal input modes.
+    pub fn modes(&self) -> TerminalModes {
+        let screen = lock(&self.shared.screen);
+        TerminalModes::from_parts(&screen.emulator, screen.scanner.keyboard())
+    }
+
+    /// Hash of the current screen (see [`screen_hash`]).
+    pub fn current_hash(&self) -> String {
+        screen_hash(&lock(&self.shared.screen).emulator)
+    }
+
+    /// Write input chunks under the per-session input lock, so they are not
+    /// interleaved with other clients' input. With a zero `delay` all chunks
+    /// go out as one write; otherwise `delay` separates consecutive chunks.
+    ///
+    /// The screen hash is captured into [`Session::last_input_hash`] under the
+    /// lock, immediately before the first byte is written.
+    pub async fn write_input(&self, chunks: &[Vec<u8>], delay: Duration) -> Result<(), ApiError> {
+        let _guard = self.input.lock().await;
+        self.ensure_running()?;
+        let pre = self.current_hash();
+        *lock(&self.shared.last_input_hash) = Some(pre);
+
+        if delay.is_zero() {
+            return self.send_bytes(chunks.concat()).await;
+        }
+        for (i, chunk) in chunks.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(delay).await;
+                self.ensure_running()?;
+            }
+            self.send_bytes(chunk.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), ApiError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (ack, done) = oneshot::channel();
+        self.writer_tx
+            .send(WriteJob {
+                bytes,
+                ack: Some(ack),
+            })
+            .map_err(|_| ApiError::write_failed("PTY writer has stopped"))?;
+        match tokio::time::timeout(WRITE_ACK_TIMEOUT, done).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(ApiError::write_failed(&e)),
+            Ok(Err(_)) => Err(ApiError::write_failed("PTY writer has stopped")),
+            Err(_) => Err(ApiError::timeout(
+                format!(
+                    "Timed out after {}ms writing input to session '{}'",
+                    WRITE_ACK_TIMEOUT.as_millis(),
+                    self.display_name()
+                ),
+                "The program is not reading its input; check it with 'agent-terminal snapshot'",
+            )),
+        }
+    }
+
+    /// Resize the PTY (SIGWINCH to the child) and the emulator.
+    pub fn resize(&self, size: TermSize) -> Result<(), ApiError> {
+        self.ensure_running()?;
+        lock(&self.master)
+            .resize(size.into())
+            .map_err(|e| ApiError::command_failed(format!("Failed to resize PTY: {}", e)))?;
+        {
+            let mut screen = lock(&self.shared.screen);
+            screen.emulator.resize(size);
+            screen.size = size;
+        }
+        self.shared.bump();
+        Ok(())
+    }
+
+    /// Stop the child: SIGHUP to its process group, SIGTERM after 100 ms,
+    /// SIGKILL after another 400 ms. Runs on the blocking pool; returns once
+    /// the child has been reaped (or the escalation is exhausted).
+    pub async fn terminate(self: &Arc<Self>) {
+        let session = self.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || session.terminate_blocking()).await {
+            warn!("terminate task failed: {}", e);
+        }
+    }
+
+    fn terminate_blocking(&self) {
+        let Some(pid) = self.pid else {
+            return;
+        };
+        for (signal, grace) in pty::KILL_ESCALATION {
+            if self.shared.child_reaped.load(Ordering::SeqCst) {
+                return;
+            }
+            pty::signal_group(pid, signal);
+            let until = Instant::now() + grace;
+            while Instant::now() < until {
+                if self.shared.child_reaped.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        warn!(
+            "Session {} (pid {}) did not exit after SIGKILL",
+            self.id, pid
+        );
+    }
+
     /// Get session info for protocol responses.
     pub fn info(&self) -> SessionInfo {
+        let size = self.size();
+        let (status, exit_code, signal, exited_at) = match self.status() {
+            SessionStatus::Running => (SessionStatusKind::Running, None, None, None),
+            SessionStatus::Exited { code, signal, at } => (
+                SessionStatusKind::Exited,
+                code,
+                signal,
+                Some(at.to_rfc3339()),
+            ),
+        };
         SessionInfo {
             id: self.id.0.clone(),
             name: self.name.clone(),
             command: self.command.clone(),
             created_at: self.created_at.to_rfc3339(),
+            status,
+            exit_code,
+            signal,
+            exited_at,
+            pid: self.pid,
+            cols: size.cols,
+            rows: size.rows,
         }
     }
 
-    /// Check if terminal is in application cursor mode.
-    pub async fn application_cursor(&self) -> bool {
-        self.terminal.lock().await.application_cursor()
+    pub fn metadata(&self) -> SessionMetadata {
+        SessionMetadata {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            workspace: self.workspace.clone(),
+        }
     }
 
-    /// Write bytes to the PTY (send input to the terminal).
-    pub async fn write(&self, data: &[u8]) -> anyhow::Result<()> {
-        self.pty.write(data).await
+    /// Read the current screen.
+    pub fn snapshot_data(
+        &self,
+        options: SnapshotOptions,
+        features: RenderFeatures,
+    ) -> SnapshotData {
+        let screen = lock(&self.shared.screen);
+        let terminal = &screen.emulator;
+        let text = terminal.get_text();
+        let cursor_pos = terminal.cursor_position();
+        let cursor_visible = terminal.cursor_visible();
+
+        let elements = options.with_elements.then(|| {
+            let ctx = ClassifyContext::new().with_cursor(cursor_pos.0, cursor_pos.1);
+            detect(terminal, &ctx)
+        });
+        let content_hash = options
+            .with_content_hash
+            .then(|| compute_content_hash(&text));
+        let rows = options.with_rows.then(|| build_rows(terminal, features));
+        let clusters = options.with_clusters.then(|| segment_grid(terminal));
+
+        SnapshotData {
+            text,
+            cursor_pos,
+            cursor_visible,
+            size: screen.size,
+            term: self.term.clone(),
+            elements,
+            content_hash,
+            rows,
+            clusters,
+        }
+    }
+}
+
+/// Observation API for the CLI layer (act-and-observe, `wait`, `ls`).
+/// Not all of it is wired into the current request handlers yet.
+#[allow(dead_code)]
+impl Session {
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
-    /// Drain pending PTY output and feed to terminal emulator.
-    ///
-    /// Call this before taking a snapshot to ensure screen state is current.
-    ///
-    /// To prevent blocking on noisy processes, this has limits:
-    /// - Maximum 100 iterations (reads)
-    /// - Maximum 1MB total data
-    /// - 10ms timeout per read
-    ///
-    /// These limits ensure the drain completes quickly even with high-output processes.
-    pub async fn drain_pty_output(&self) {
-        use std::time::Duration;
-        use tokio::time::timeout;
+    /// Current change generation.
+    pub fn generation(&self) -> u64 {
+        *self.shared.generation.borrow()
+    }
 
-        // Limits to prevent blocking on noisy processes
-        const MAX_ITERATIONS: usize = 100;
-        const MAX_BYTES: usize = 1024 * 1024; // 1 MB
+    /// When the terminal state last changed.
+    pub fn last_change_at(&self) -> Instant {
+        *lock(&self.shared.last_change_at)
+    }
 
-        let mut terminal = self.terminal.lock().await;
-        let mut iterations = 0;
-        let mut total_bytes = 0;
+    /// Screen hash captured immediately before the most recent input write.
+    pub fn last_input_hash(&self) -> Option<String> {
+        lock(&self.shared.last_input_hash).clone()
+    }
 
-        // Read available data from PTY (non-blocking via short timeout)
+    /// Run `f` against the live emulator. Keep `f` short and synchronous: the
+    /// reader thread is blocked while it runs.
+    pub fn with_screen<R>(&self, f: impl FnOnce(&TerminalEmulator) -> R) -> R {
+        f(&lock(&self.shared.screen).emulator)
+    }
+
+    /// Write one buffer of input atomically. See [`Session::write_input`].
+    pub async fn write_bytes(&self, bytes: &[u8]) -> Result<(), ApiError> {
+        self.write_input(&[bytes.to_vec()], Duration::ZERO).await
+    }
+
+    /// Wait until `check` yields a value, re-evaluating after every change
+    /// and on the [`SAFETY_TICK`]. Returns `None` once `deadline` passes (after
+    /// one final check).
+    pub async fn wait_until<T>(
+        &self,
+        deadline: Instant,
+        mut check: impl FnMut(&Session) -> Option<T>,
+    ) -> Option<T> {
+        let mut rx = self.subscribe();
         loop {
-            if iterations >= MAX_ITERATIONS {
-                debug!(
-                    "Drain hit iteration limit ({} iterations, {} bytes)",
-                    iterations, total_bytes
-                );
-                break;
+            rx.borrow_and_update();
+            if let Some(v) = check(self) {
+                return Some(v);
             }
+            if !next_change(&mut rx, deadline).await {
+                return check(self);
+            }
+        }
+    }
 
-            match timeout(Duration::from_millis(10), self.pty.read()).await {
-                Ok(Some(data)) => {
-                    let len = data.len();
-                    debug!("Fed {} bytes to terminal emulator", len);
-                    terminal.feed(&data);
+    /// Wait for the process to exit; returns the exit status, or `None` on timeout.
+    pub async fn wait_exit(&self, deadline: Instant) -> Option<SessionStatus> {
+        self.wait_until(deadline, |s| {
+            let status = s.status();
+            (!status.is_running()).then_some(status)
+        })
+        .await
+    }
+}
 
-                    iterations += 1;
-                    total_bytes += len;
-
-                    if total_bytes >= MAX_BYTES {
-                        debug!(
-                            "Drain hit byte limit ({} iterations, {} bytes)",
-                            iterations, total_bytes
-                        );
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    // PTY closed
-                    debug!("PTY channel closed");
-                    break;
-                }
-                Err(_) => {
-                    // Timeout - no more data available
-                    break;
-                }
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Safety net (e.g. manager dropped without kill): never leave a child
+        // running unsupervised. Non-blocking; the waiter thread reaps it.
+        if let Some(pid) = self.pid {
+            if !self.shared.child_reaped.load(Ordering::SeqCst) {
+                pty::signal_group(pid, libc::SIGKILL);
             }
         }
     }
 }
 
-/// Maximum number of concurrent sessions to prevent resource exhaustion.
-const MAX_SESSIONS: usize = 100;
+fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) -> Result<(), ApiError> {
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(f)
+        .map(|_| ())
+        .map_err(|e| ApiError::internal(format!("Failed to start session thread: {e}")))
+}
 
-/// Manages active PTY sessions.
-///
-/// Thread-safe via interior mutability with RwLock.
+fn reader_loop(
+    mut reader: Box<dyn std::io::Read + Send>,
+    shared: &Shared,
+    replies: &std_mpsc::Sender<WriteJob>,
+) {
+    let mut buf = vec![0u8; READ_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => shared.ingest(&buf[..n], replies),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // EIO is how Linux reports "slave closed" on a PTY master.
+            Err(e) => {
+                debug!("PTY reader stopped: {}", e);
+                break;
+            }
+        }
+    }
+    shared.reader_done.store(true, Ordering::SeqCst);
+}
+
+fn writer_loop(mut writer: Box<dyn std::io::Write + Send>, rx: std_mpsc::Receiver<WriteJob>) {
+    while let Ok(job) = rx.recv() {
+        let result = writer
+            .write_all(&job.bytes)
+            .and_then(|_| writer.flush())
+            .map_err(|e| e.to_string());
+        let failed = result.is_err();
+        if let Some(ack) = job.ack {
+            let _ = ack.send(result);
+        }
+        if failed {
+            break;
+        }
+    }
+    debug!("PTY writer exiting");
+}
+
+fn waiter_loop(mut child: Box<dyn Child + Send + Sync>, pid: Option<u32>, shared: &Shared) {
+    let exit = match pid {
+        Some(pid) => pty::wait_pid_blocking(pid),
+        None => pty::wait_child_blocking(child.as_mut()),
+    };
+    shared.child_reaped.store(true, Ordering::SeqCst);
+    let until = Instant::now() + EXIT_DRAIN_GRACE;
+    while !shared.reader_done.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared.mark_exited(exit);
+}
+
+/// Owns all sessions.
 pub struct SessionManager {
-    sessions: RwLock<HashMap<SessionId, Session>>,
+    sessions: RwLock<HashMap<SessionId, Arc<Session>>>,
     /// Global snapshot counter for unique snapshot IDs.
     snapshot_counter: AtomicU64,
+    exited_ttl: Duration,
 }
 
 impl Default for SessionManager {
@@ -216,396 +744,240 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
-    /// Create a new session manager.
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             snapshot_counter: AtomicU64::new(1),
+            exited_ttl: EXITED_SESSION_TTL,
         }
     }
 
+    /// Override how long exited sessions are kept (tests).
+    #[cfg(test)]
+    pub fn with_exited_ttl(mut self, ttl: Duration) -> Self {
+        self.exited_ttl = ttl;
+        self
+    }
+
+    fn read_map(&self) -> std::sync::RwLockReadGuard<'_, HashMap<SessionId, Arc<Session>>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_map(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<SessionId, Arc<Session>>> {
+        self.sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn all(&self) -> Vec<Arc<Session>> {
+        self.read_map().values().cloned().collect()
+    }
+
     /// Get the next snapshot ID (incrementing counter).
-    ///
-    /// Uses Relaxed ordering since snapshot IDs only need uniqueness, not global ordering.
     pub fn next_snapshot_id(&self) -> u64 {
         self.snapshot_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Create a new session by spawning a PTY.
-    ///
-    /// Returns the session ID on success.
-    /// Returns an error if:
-    /// - Maximum session limit is reached
-    /// - A session with the same name already exists
-    /// - Spawn fails
-    ///
-    /// If `cwd` is provided, the spawned process runs in that directory.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_session(
-        &self,
-        command: Vec<String>,
-        name: Option<String>,
-        size: Option<TermSize>,
-        cwd: Option<String>,
-        workspace: ResolvedWorkspace,
-        term: String,
-        colorterm: Option<String>,
-    ) -> Result<SessionId, ApiError> {
-        let name = name.or_else(|| Some("default".to_string()));
+    /// Spawn a new session. Fails if the session limit is reached, the name
+    /// is taken (by a running or exited session), or the spawn fails.
+    pub async fn create_session(&self, opts: SpawnOptions) -> Result<SessionId, ApiError> {
+        let mut opts = opts;
+        let name = opts.name.take().unwrap_or_else(|| "default".to_string());
+        opts.name = Some(name.clone());
 
-        // Check session limit and name uniqueness before spawning to prevent
-        // expensive work when the request will fail.
-        {
-            let sessions = self.sessions.read().await;
-            if sessions.len() >= MAX_SESSIONS {
-                return Err(ApiError::session_limit_reached(MAX_SESSIONS));
-            }
-            if let Some(ref n) = name {
-                if sessions.values().any(|s| s.name.as_deref() == Some(n)) {
-                    return Err(ApiError::duplicate_session_name(n));
-                }
-            }
-        }
-
-        let size = size.unwrap_or_default();
-
-        // Spawn the PTY session
-        // Build environment overrides for TERM and COLORTERM
-        let mut env_overrides = vec![("TERM".to_string(), term.clone())];
-        if let Some(ct) = colorterm {
-            env_overrides.push(("COLORTERM".to_string(), ct));
-        }
-
-        let pty_session = PtySession::spawn(&command, size, cwd.as_deref(), &env_overrides)
-            .map_err(|e| ApiError::spawn_failed(&command, &e.to_string()))?;
-
-        // Wrap in async handle
-        let pty = AsyncPtyHandle::new(pty_session)
-            .map_err(|e| ApiError::spawn_failed(&command, &e.to_string()))?;
-
-        // Create terminal emulator to track screen state
-        let terminal = Arc::new(Mutex::new(TerminalEmulator::new(size)));
+        self.check_can_insert(&name)?;
 
         let id = SessionId::new();
-        let session = Session {
-            id: id.clone(),
-            name,
-            command,
-            created_at: Utc::now(),
-            size,
-            term,
-            workspace,
-            pty,
-            terminal,
-        };
+        let spawn_id = id.clone();
+        let session = tokio::task::spawn_blocking(move || Session::spawn(spawn_id, opts))
+            .await
+            .map_err(|e| ApiError::internal(format!("spawn task failed: {e}")))??;
 
-        let mut sessions = self.sessions.write().await;
-        if sessions.len() >= MAX_SESSIONS {
-            drop(sessions);
-            session.pty.shutdown().await;
-            return Err(ApiError::session_limit_reached(MAX_SESSIONS));
-        }
-        if let Some(ref n) = session.name {
-            if sessions.values().any(|s| s.name.as_deref() == Some(n)) {
-                drop(sessions);
-                session.pty.shutdown().await;
-                return Err(ApiError::duplicate_session_name(n));
+        let rejected = {
+            let mut map = self.write_map();
+            match Self::insert_error(&map, &name) {
+                Some(err) => Some(err),
+                None => {
+                    map.insert(id.clone(), session.clone());
+                    None
+                }
             }
+        };
+        if let Some(err) = rejected {
+            session.terminate().await;
+            return Err(err);
         }
-        sessions.insert(id.clone(), session);
-
         Ok(id)
     }
 
-    /// Get a reference to a session by ID.
-    ///
-    /// Returns an error if the session doesn't exist.
-    #[cfg(test)]
-    pub async fn get_session<F, R>(&self, id: &SessionId, f: F) -> Result<R, ApiError>
-    where
-        F: FnOnce(&Session) -> R,
-    {
-        let sessions = self.sessions.read().await;
-        match sessions.get(id) {
-            Some(session) => Ok(f(session)),
-            None => Err(ApiError::session_not_found(&id.0)),
+    fn check_can_insert(&self, name: &str) -> Result<(), ApiError> {
+        match Self::insert_error(&self.read_map(), name) {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
-    pub async fn session_metadata(&self, id: &SessionId) -> Result<SessionMetadata, ApiError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions
+    fn insert_error(map: &HashMap<SessionId, Arc<Session>>, name: &str) -> Option<ApiError> {
+        if map.len() >= MAX_SESSIONS {
+            return Some(ApiError::session_limit_reached(MAX_SESSIONS));
+        }
+        if map.values().any(|s| s.name.as_deref() == Some(name)) {
+            return Some(ApiError::duplicate_session_name(name));
+        }
+        None
+    }
+
+    /// Look up a session by id.
+    pub fn get(&self, id: &SessionId) -> Result<Arc<Session>, ApiError> {
+        self.read_map()
             .get(id)
-            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
-
-        Ok(SessionMetadata {
-            id: session.id.clone(),
-            name: session.name.clone(),
-            workspace: session.workspace.clone(),
-        })
+            .cloned()
+            .ok_or_else(|| ApiError::session_not_found(&id.0))
     }
 
-    /// Kill a session by ID.
-    ///
-    /// Returns an error if the session doesn't exist.
-    pub async fn kill_session(&self, id: &SessionId) -> Result<(), ApiError> {
-        let mut sessions = self.sessions.write().await;
-        match sessions.remove(id) {
-            Some(session) => {
-                // Shutdown the async PTY handle (drops writer, signals reader to stop)
-                session.pty.shutdown().await;
-                Ok(())
+    /// Resolve a session by id or name; `None` means the `default` session.
+    pub fn resolve(&self, identifier: Option<&str>) -> Result<Arc<Session>, ApiError> {
+        let map = self.read_map();
+        let wanted = identifier.unwrap_or("default");
+        if identifier.is_some() {
+            if let Some(s) = map.get(&SessionId::from(wanted)) {
+                return Ok(s.clone());
             }
-            None => Err(ApiError::session_not_found(&id.0)),
         }
+        map.values()
+            .find(|s| s.name.as_deref() == Some(wanted))
+            .cloned()
+            .ok_or_else(|| ApiError::session_not_found(wanted))
     }
 
-    /// List all active sessions.
-    pub async fn list_sessions(&self) -> Vec<SessionInfo> {
-        let sessions = self.sessions.read().await;
-        sessions.values().map(|s| s.info()).collect()
+    /// Resolve to a session id (see [`SessionManager::resolve`]).
+    pub fn resolve_id(&self, identifier: Option<&str>) -> Result<SessionId, ApiError> {
+        self.resolve(identifier).map(|s| s.id.clone())
     }
 
-    /// Get the number of active sessions.
+    pub fn session_metadata(&self, id: &SessionId) -> Result<SessionMetadata, ApiError> {
+        self.get(id).map(|s| s.metadata())
+    }
+
+    /// Kill (if running) and remove a session.
+    pub async fn kill_session(&self, id: &SessionId) -> Result<(), ApiError> {
+        let session = self
+            .write_map()
+            .remove(id)
+            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
+        session.terminate().await;
+        Ok(())
+    }
+
+    /// Kill and remove every session, concurrently.
+    pub async fn kill_all(&self) {
+        let sessions: Vec<Arc<Session>> = self.write_map().drain().map(|(_, s)| s).collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for session in sessions {
+            tasks.spawn(async move { session.terminate().await });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Info for every session (running and exited).
+    pub fn list_sessions(&self) -> Vec<SessionInfo> {
+        self.all().iter().map(|s| s.info()).collect()
+    }
+
+    /// (total sessions, running sessions).
+    pub fn counts(&self) -> (usize, usize) {
+        let all = self.all();
+        let running = all.iter().filter(|s| s.is_running()).count();
+        (all.len(), running)
+    }
+
     #[cfg(test)]
-    pub async fn session_count(&self) -> usize {
-        self.sessions.read().await.len()
-    }
-
-    /// Check if there are no active sessions.
-    pub async fn is_empty(&self) -> bool {
-        self.sessions.read().await.is_empty()
+    pub fn session_count(&self) -> usize {
+        self.read_map().len()
     }
 
     /// Get a session ID by name.
-    ///
-    /// Returns None if no session with that name exists.
-    pub async fn find_by_name(&self, name: &str) -> Option<SessionId> {
-        let sessions = self.sessions.read().await;
-        sessions
+    #[cfg(test)]
+    pub fn find_by_name(&self, name: &str) -> Option<SessionId> {
+        self.read_map()
             .values()
             .find(|s| s.name.as_deref() == Some(name))
             .map(|s| s.id.clone())
     }
 
-    /// Resolve a session identifier to a SessionId.
-    ///
-    /// The identifier can be:
-    /// - None: returns the default session (name: "default")
-    /// - A session ID (UUID format)
-    /// - A session name
-    ///
-    /// Returns an error if no matching session is found.
-    pub async fn resolve_session(&self, identifier: Option<&str>) -> Result<SessionId, ApiError> {
-        match identifier {
-            None => {
-                // Return default session
-                self.find_by_name("default")
-                    .await
-                    .ok_or_else(|| ApiError::session_not_found("default"))
-            }
-            Some(id_or_name) => {
-                let sessions = self.sessions.read().await;
-                // First try as session ID
-                let id = SessionId::from(id_or_name);
-                if sessions.contains_key(&id) {
-                    return Ok(id);
-                }
-
-                // Then try as session name
-                sessions
-                    .values()
-                    .find(|s| s.name.as_deref() == Some(id_or_name))
-                    .map(|s| s.id.clone())
-                    .ok_or_else(|| ApiError::session_not_found(id_or_name))
-            }
-        }
-    }
-
-    /// Get snapshot data with explicit output controls.
-    pub async fn get_snapshot_data_with_options(
+    pub fn get_snapshot_data_with_options(
         &self,
         id: &SessionId,
         options: SnapshotOptions,
         features: RenderFeatures,
     ) -> Result<SnapshotData, ApiError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
-
-        // Drain pending PTY output to update terminal state
-        session.drain_pty_output().await;
-
-        // Lock terminal once for all reads
-        let terminal = session.terminal.lock().await;
-
-        // Get snapshot data
-        let text = terminal.get_text();
-        let cursor_pos = terminal.cursor_position();
-        let cursor_visible = terminal.cursor_visible();
-        let size = session.size;
-        let term = session.term.clone();
-
-        // Detect UI elements only when explicitly requested.
-        let elements = if options.with_elements {
-            let (cursor_row, cursor_col) = cursor_pos;
-            let ctx = ClassifyContext::new().with_cursor(cursor_row, cursor_col);
-            Some(detect(&*terminal, &ctx))
-        } else {
-            None
-        };
-
-        let content_hash = if options.with_content_hash {
-            Some(compute_content_hash(&text))
-        } else {
-            None
-        };
-
-        let rows = if options.with_rows {
-            Some(build_rows(&*terminal, features))
-        } else {
-            None
-        };
-
-        let clusters = if options.with_clusters {
-            Some(segment_grid(&*terminal))
-        } else {
-            None
-        };
-
-        Ok(SnapshotData {
-            text,
-            cursor_pos,
-            cursor_visible,
-            size,
-            term,
-            elements,
-            content_hash,
-            rows,
-            clusters,
-        })
+        Ok(self.get(id)?.snapshot_data(options, features))
     }
 
-    /// Write bytes to a session's PTY.
-    pub async fn write_to_session(&self, id: &SessionId, data: &[u8]) -> Result<(), ApiError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
-
-        session
-            .write(data)
-            .await
-            .map_err(|e| ApiError::write_failed(&e.to_string()))
-    }
-
-    /// Resize a session's terminal.
-    ///
-    /// Updates both the PTY size (sends SIGWINCH to child) and the terminal emulator.
-    pub async fn resize_session(
+    /// Write input to a running session (see [`Session::write_input`]).
+    pub async fn write_to_session(
         &self,
         id: &SessionId,
-        cols: u16,
-        rows: u16,
+        chunks: &[Vec<u8>],
+        delay: Duration,
     ) -> Result<(), ApiError> {
-        let mut sessions = self.sessions.write().await;
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
-
-        let new_size = TermSize { cols, rows };
-
-        // Resize the PTY (sends SIGWINCH to child process)
-        session
-            .pty
-            .resize(new_size)
-            .map_err(|e| ApiError::command_failed(format!("Failed to resize PTY: {}", e)))?;
-
-        // Update session's stored size
-        session.size = new_size;
-
-        // Resize the terminal emulator
-        session.terminal.lock().await.resize(new_size);
-
-        Ok(())
+        let session = self.get(id)?;
+        session.write_input(chunks, delay).await
     }
 
-    /// Get terminal size for a session.
-    pub async fn get_terminal_size(&self, id: &SessionId) -> Result<TermSize, ApiError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
-        Ok(session.size)
+    pub fn resize_session(&self, id: &SessionId, cols: u16, rows: u16) -> Result<(), ApiError> {
+        self.get(id)?.resize(TermSize { cols, rows })
     }
 
-    /// Get the application cursor mode for a session.
-    ///
-    /// Drains pending PTY output first to ensure mode is current.
-    /// When true, arrow keys should send SS3 sequences instead of CSI.
-    pub async fn get_application_cursor_mode(&self, id: &SessionId) -> Result<bool, ApiError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| ApiError::session_not_found(&id.0))?;
-
-        // Drain to get current terminal state
-        session.drain_pty_output().await;
-        Ok(session.application_cursor().await)
+    pub fn get_terminal_size(&self, id: &SessionId) -> Result<TermSize, ApiError> {
+        Ok(self.get(id)?.size())
     }
 
-    /// Spawn a background task that cleans up dead sessions.
-    ///
-    /// Periodically checks if child processes have exited and removes their sessions.
-    /// This ensures `list-sessions` only shows live sessions and enables idle shutdown
-    /// to work correctly (daemon won't stay alive due to dead sessions).
-    ///
-    /// The task runs until the SessionManager is dropped (via the Arc weak reference).
-    pub fn spawn_cleaner(self: &Arc<Self>) {
-        let weak_self = Arc::downgrade(self);
+    pub fn get_modes(&self, id: &SessionId) -> Result<TerminalModes, ApiError> {
+        Ok(self.get(id)?.modes())
+    }
 
+    pub fn subscribe(&self, id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
+        Ok(self.get(id)?.subscribe())
+    }
+
+    pub fn status(&self, id: &SessionId) -> Result<SessionStatus, ApiError> {
+        Ok(self.get(id)?.status())
+    }
+
+    /// Remove sessions that exited more than the TTL ago.
+    pub fn remove_expired(&self) -> usize {
+        let now = Utc::now();
+        let ttl = chrono::Duration::from_std(self.exited_ttl).unwrap_or(chrono::Duration::MAX);
+        let mut map = self.write_map();
+        let before = map.len();
+        map.retain(|id, s| match s.status() {
+            SessionStatus::Exited { at, .. } if now - at >= ttl => {
+                info!(
+                    "Removing exited session {} ({}) after TTL",
+                    id,
+                    s.display_name()
+                );
+                false
+            }
+            _ => true,
+        });
+        before - map.len()
+    }
+
+    /// Spawn the background task that removes exited sessions after the TTL.
+    /// Exits when the manager is dropped.
+    pub fn spawn_reaper(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            const CLEANUP_INTERVAL: Duration = Duration::from_millis(500);
-
             loop {
-                tokio::time::sleep(CLEANUP_INTERVAL).await;
-
-                // Try to upgrade weak reference; if it fails, SessionManager was dropped
-                let Some(manager) = weak_self.upgrade() else {
-                    debug!("SessionManager dropped, cleaner exiting");
+                tokio::time::sleep(REAPER_INTERVAL).await;
+                let Some(manager) = weak.upgrade() else {
                     break;
                 };
-
-                // Collect IDs of sessions with dead processes
-                let dead_sessions: Vec<SessionId> = {
-                    let sessions = manager.sessions.read().await;
-                    sessions
-                        .iter()
-                        .filter_map(|(id, session)| {
-                            // Check if child process has exited
-                            if session.pty.has_exited().unwrap_or(false) {
-                                Some(id.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-
-                // Remove dead sessions
-                if !dead_sessions.is_empty() {
-                    let mut sessions = manager.sessions.write().await;
-                    for id in dead_sessions {
-                        if let Some(session) = sessions.remove(&id) {
-                            info!(
-                                "Cleaned up session {} ({:?}) - process exited",
-                                id,
-                                session.name.as_deref().unwrap_or("unnamed")
-                            );
-                        }
-                    }
-                }
+                manager.remove_expired();
             }
         });
     }
@@ -614,6 +986,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_terminal_core::error::ErrorCode;
 
     fn test_workspace() -> ResolvedWorkspace {
         let dir = tempfile::tempdir().expect("tempdir").keep();
@@ -623,460 +996,417 @@ mod tests {
         }
     }
 
+    fn opts(command: &[&str], name: Option<&str>) -> SpawnOptions {
+        SpawnOptions {
+            command: command.iter().map(|s| s.to_string()).collect(),
+            name: name.map(str::to_string),
+            size: TermSize::default(),
+            cwd: None,
+            env: vec![],
+            workspace: test_workspace(),
+            term: "xterm-256color".into(),
+            colorterm: None,
+        }
+    }
+
+    fn deadline(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    async fn wait_text(session: &Session, needle: &str) -> bool {
+        session
+            .wait_until(deadline(5000), |s| {
+                s.with_screen(|t| t.get_text().contains(needle))
+                    .then_some(())
+            })
+            .await
+            .is_some()
+    }
+
+    #[test]
+    fn child_env_strips_agent_terminal_vars_and_sets_term() {
+        let env = child_env(
+            &[
+                ("PATH".into(), "/p".into()),
+                ("FOO".into(), "x".into()),
+                ("TERM".into(), "dumb".into()),
+                ("AGENT_TERMINAL_INSTANCE".into(), "i".into()),
+                ("AGENT_TERMINAL_SOCKET_DIR".into(), "/s".into()),
+            ],
+            "xterm-direct",
+            Some("truecolor"),
+        );
+        assert_eq!(
+            env,
+            vec![
+                ("PATH".to_string(), "/p".to_string()),
+                ("FOO".to_string(), "x".to_string()),
+                ("TERM".to_string(), "xterm-direct".to_string()),
+                ("COLORTERM".to_string(), "truecolor".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_env_supplies_path_when_missing() {
+        let env = child_env(&[], "xterm", None);
+        assert!(env.iter().any(|(k, _)| k == "PATH"));
+        assert!(env.contains(&("TERM".to_string(), "xterm".to_string())));
+    }
+
     #[tokio::test]
-    async fn test_create_and_get_session() {
+    async fn create_get_and_info() {
         let manager = SessionManager::new();
-
-        // Create a session running echo
         let id = manager
-            .create_session(
-                vec!["echo".to_string(), "hello".to_string()],
-                Some("test-session".to_string()),
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
+            .create_session(opts(&["echo", "hello"], Some("test-session")))
             .await
-            .expect("Failed to create session");
-
-        // Verify we can get it
-        let info = manager
-            .get_session(&id, |s| s.info())
-            .await
-            .expect("Failed to get session");
-
+            .expect("create");
+        let info = manager.get(&id).expect("get").info();
         assert_eq!(info.id, id.0);
         assert_eq!(info.name, Some("test-session".to_string()));
         assert_eq!(info.command, vec!["echo", "hello"]);
+        assert_eq!((info.cols, info.rows), (80, 24));
+        assert!(info.pid.is_some());
     }
 
     #[tokio::test]
-    async fn test_kill_session() {
+    async fn output_is_fed_continuously_without_polling() {
         let manager = SessionManager::new();
-
-        // Create a session
+        let marker = tempfile::tempdir().expect("tempdir");
+        let done = marker.path().join("done");
+        let script = format!("seq 1 200000; touch {}", done.display());
         let id = manager
-            .create_session(
-                vec!["cat".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
+            .create_session(opts(&["sh", "-c", &script], None))
             .await
-            .expect("Failed to create session");
+            .expect("create");
+        let start = Instant::now();
+        while !done.exists() && start.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(done.exists(), "child stalled while nobody polled");
+        let session = manager.get(&id).unwrap();
+        assert!(wait_text(&session, "200000").await);
+    }
 
-        assert_eq!(manager.session_count().await, 1);
+    #[tokio::test]
+    async fn exited_session_keeps_final_screen_and_status() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(&["sh", "-c", "echo final-words; exit 7"], None))
+            .await
+            .expect("create");
+        let session = manager.get(&id).unwrap();
+        let status = session.wait_exit(deadline(5000)).await.expect("exits");
+        assert!(matches!(
+            status,
+            SessionStatus::Exited {
+                code: Some(7),
+                signal: None,
+                ..
+            }
+        ));
+        assert!(session.with_screen(|t| t.get_text().contains("final-words")));
+        let info = manager.list_sessions().pop().unwrap();
+        assert_eq!(info.status, SessionStatusKind::Exited);
+        assert_eq!(info.exit_code, Some(7));
+        assert_eq!(manager.counts(), (1, 0));
+    }
 
-        // Kill it
+    #[tokio::test]
+    async fn input_and_resize_on_exited_session_fail_with_session_exited() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(&["true"], None))
+            .await
+            .expect("create");
+        let session = manager.get(&id).unwrap();
+        session.wait_exit(deadline(5000)).await.expect("exits");
+
+        let err = session.write_bytes(b"x").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SessionExited);
+        let err = manager.resize_session(&id, 100, 30).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SessionExited);
+    }
+
+    #[tokio::test]
+    async fn exited_sessions_are_removed_after_ttl_only() {
+        let manager = SessionManager::new().with_exited_ttl(Duration::from_millis(50));
+        let running = manager
+            .create_session(opts(&["cat"], Some("live")))
+            .await
+            .unwrap();
+        let exited = manager
+            .create_session(opts(&["true"], Some("gone")))
+            .await
+            .unwrap();
         manager
-            .kill_session(&id)
+            .get(&exited)
+            .unwrap()
+            .wait_exit(deadline(5000))
             .await
-            .expect("Failed to kill session");
-
-        assert_eq!(manager.session_count().await, 0);
-
-        // Getting it should fail
-        let result = manager.get_session(&id, |s| s.info()).await;
-        assert!(result.is_err());
+            .expect("exits");
+        assert_eq!(manager.remove_expired(), 0, "TTL not yet elapsed");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(manager.remove_expired(), 1);
+        assert!(manager.get(&running).is_ok());
+        assert!(manager.get(&exited).is_err());
+        manager.kill_all().await;
     }
 
     #[tokio::test]
-    async fn test_list_sessions() {
+    async fn kill_reaps_child_and_removes_session() {
         let manager = SessionManager::new();
-
-        // Create a few sessions
-        let _id1 = manager
-            .create_session(
-                vec!["echo".to_string(), "1".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create session 1");
-
-        let _id2 = manager
-            .create_session(
-                vec!["echo".to_string(), "2".to_string()],
-                Some("named".to_string()),
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create session 2");
-
-        let sessions = manager.list_sessions().await;
-        assert_eq!(sessions.len(), 2);
-
-        // Both sessions should have names (default is assigned when omitted)
-        let named_count = sessions.iter().filter(|s| s.name.is_some()).count();
-        assert_eq!(named_count, 2);
-    }
-
-    #[tokio::test]
-    async fn test_find_by_name() {
-        let manager = SessionManager::new();
-
         let id = manager
-            .create_session(
-                vec!["echo".to_string()],
-                Some("findme".to_string()),
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
+            .create_session(opts(&["sleep", "30"], None))
             .await
-            .expect("Failed to create session");
-
-        // Find by name should work
-        let found = manager.find_by_name("findme").await;
-        assert_eq!(found, Some(id));
-
-        // Non-existent name returns None
-        let not_found = manager.find_by_name("nope").await;
-        assert_eq!(not_found, None);
-    }
-
-    #[tokio::test]
-    async fn test_session_not_found_error() {
-        use agent_terminal_core::error::ErrorCode;
-
-        let manager = SessionManager::new();
-
-        let fake_id = SessionId::from("nonexistent");
-        let result = manager.get_session(&fake_id, |s| s.info()).await;
-
-        match result {
-            Err(err) => {
-                assert!(matches!(err.code, ErrorCode::SessionNotFound));
-                assert!(err.suggestion.is_some());
-            }
-            Ok(_) => panic!("Expected error for nonexistent session"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_resolve_session_by_id() {
-        let manager = SessionManager::new();
-
-        let id = manager
-            .create_session(
-                vec!["echo".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create session");
-
-        // Resolve by ID
-        let resolved = manager.resolve_session(Some(&id.0)).await;
-        assert_eq!(resolved.unwrap(), id);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_session_by_name() {
-        let manager = SessionManager::new();
-
-        let id = manager
-            .create_session(
-                vec!["echo".to_string()],
-                Some("my-session".to_string()),
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create session");
-
-        // Resolve by name
-        let resolved = manager.resolve_session(Some("my-session")).await;
-        assert_eq!(resolved.unwrap(), id);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_session_default() {
-        let manager = SessionManager::new();
-
-        let id = manager
-            .create_session(
-                vec!["echo".to_string(), "1".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create default session");
-
-        // Resolve with None should return default session
-        let resolved = manager.resolve_session(None).await;
-        assert_eq!(resolved.unwrap(), id);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_session_no_sessions_error() {
-        use agent_terminal_core::error::ErrorCode;
-
-        let manager = SessionManager::new();
-
-        let result = manager.resolve_session(None).await;
-        match result {
-            Err(err) => {
-                assert!(matches!(err.code, ErrorCode::SessionNotFound));
-                assert!(err.suggestion.is_some());
-            }
-            Ok(_) => panic!("Expected error when no sessions exist"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_default_session_name_auto_assigned() {
-        let manager = SessionManager::new();
-
-        let id = manager
-            .create_session(
-                vec!["echo".to_string(), "default".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create default session");
-
-        let info = manager
-            .get_session(&id, |s| s.info())
-            .await
-            .expect("Failed to get session info");
-
-        assert_eq!(info.name, Some("default".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_session_name_error() {
-        let manager = SessionManager::new();
-
-        // Create first session with name
-        let _id1 = manager
-            .create_session(
-                vec!["echo".to_string()],
-                Some("unique-name".to_string()),
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create first session");
-
-        // Try to create another with the same name
-        let result = manager
-            .create_session(
-                vec!["echo".to_string()],
-                Some("unique-name".to_string()),
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await;
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("already exists"),
-            "Expected 'already exists' in error, got: {}",
-            err_msg
-        );
-    }
-
-    #[tokio::test]
-    async fn test_default_session_duplicate_error() {
-        let manager = SessionManager::new();
-
-        let _id1 = manager
-            .create_session(
-                vec!["echo".to_string(), "1".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create default session");
-
-        let result = manager
-            .create_session(
-                vec!["echo".to_string(), "2".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await;
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("already exists"),
-            "Expected 'already exists' in error, got: {}",
-            err_msg
-        );
-    }
-
-    #[tokio::test]
-    async fn test_cleaner_removes_dead_sessions() {
-        let manager = Arc::new(SessionManager::new());
-
-        // Spawn a short-lived process (echo exits immediately)
-        let id = manager
-            .create_session(
-                vec!["echo".to_string(), "goodbye".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create session");
-
-        // Session should exist
-        assert_eq!(manager.session_count().await, 1);
-
-        // Start the cleaner
-        manager.spawn_cleaner();
-
-        // Give the process time to exit and cleaner to run
-        // Echo exits immediately, cleaner runs every 500ms
-        tokio::time::sleep(Duration::from_millis(800)).await;
-
-        // Session should be cleaned up
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        let pid = session.pid().unwrap();
+        manager.kill_session(&id).await.expect("kill");
+        assert_eq!(manager.session_count(), 0);
+        let status = session.wait_exit(deadline(3000)).await.expect("exited");
         assert_eq!(
-            manager.session_count().await,
-            0,
-            "Dead session should have been cleaned up"
+            status.describe(),
+            "killed by SIGHUP",
+            "SIGHUP is enough for sleep"
         );
-
-        // Trying to resolve it should fail
-        let result = manager.resolve_session(Some(&id.0)).await;
-        assert!(result.is_err(), "Session should no longer exist");
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} should be reaped"
+        );
+        let _ = pid;
     }
 
     #[tokio::test]
-    async fn test_cleaner_keeps_live_sessions() {
-        let manager = Arc::new(SessionManager::new());
-
-        // Spawn a long-lived process (cat waits for input)
-        let _id = manager
-            .create_session(
-                vec!["cat".to_string()],
-                None,
-                None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
-            )
-            .await
-            .expect("Failed to create session");
-
-        // Session should exist
-        assert_eq!(manager.session_count().await, 1);
-
-        // Start the cleaner
-        manager.spawn_cleaner();
-
-        // Wait for cleaner to run a few times
-        tokio::time::sleep(Duration::from_millis(800)).await;
-
-        // Session should still exist (cat is still running)
-        assert_eq!(
-            manager.session_count().await,
-            1,
-            "Live session should NOT be cleaned up"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_snapshot_data_defaults_to_color_maps() {
+    async fn kill_escalates_past_ignored_signals() {
         let manager = SessionManager::new();
-
         let id = manager
-            .create_session(
-                vec![
-                    "bash".to_string(),
-                    "-lc".to_string(),
-                    "printf \"\\033[31;1mRED\\033[0m\\n\"; sleep 1".to_string(),
+            .create_session(opts(
+                &[
+                    "sh",
+                    "-c",
+                    "trap '' HUP TERM; echo armed; while :; do sleep 0.05; done",
                 ],
-                Some("styled-output".to_string()),
                 None,
-                None,
-                test_workspace(),
-                "xterm-256color".into(),
-                None,
+            ))
+            .await
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(wait_text(&session, "armed").await);
+        let start = Instant::now();
+        manager.kill_session(&id).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let status = session.wait_exit(deadline(3000)).await.expect("exited");
+        assert_eq!(status.describe(), "killed by SIGKILL");
+    }
+
+    #[tokio::test]
+    async fn answers_cursor_position_query_from_live_screen() {
+        let manager = SessionManager::new();
+        let script = r#"printf 'abc\033[6nxyz'; IFS=';' read -r -d R row col; printf '\nok:%s;%s\n' "${row#*[}" "$col"; sleep 5"#;
+        let id = manager
+            .create_session(opts(&["bash", "-c", script], None))
+            .await
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(
+            wait_text(&session, "ok:1;4").await,
+            "{}",
+            session.with_screen(|t| t.get_text())
+        );
+        manager.kill_all().await;
+    }
+
+    #[tokio::test]
+    async fn answers_device_attribute_query() {
+        let manager = SessionManager::new();
+        let script =
+            r#"printf '\033[c'; IFS= read -r -d c reply; printf '\nda:%q\n' "$reply"; sleep 5"#;
+        let id = manager
+            .create_session(opts(&["bash", "-c", script], None))
+            .await
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(
+            wait_text(&session, "?62;22").await,
+            "{}",
+            session.with_screen(|t| t.get_text())
+        );
+        manager.kill_all().await;
+    }
+
+    #[tokio::test]
+    async fn write_input_records_pre_input_hash_and_echoes() {
+        let manager = SessionManager::new();
+        let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
+        let session = manager.get(&id).unwrap();
+        assert_eq!(session.last_input_hash(), None);
+        let before = session.current_hash();
+        let mut rx = session.subscribe();
+        rx.borrow_and_update();
+        session
+            .write_input(
+                &[b"hel".to_vec(), b"lo\r".to_vec()],
+                Duration::from_millis(10),
             )
             .await
-            .expect("Failed to create styled session");
+            .expect("write");
+        assert_eq!(session.last_input_hash(), Some(before.clone()));
+        assert!(wait_text(&session, "hello").await);
+        assert!(rx.has_changed().unwrap());
+        assert_ne!(session.current_hash(), before);
+        manager.kill_all().await;
+    }
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    #[tokio::test]
+    async fn modes_track_program_requests() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(
+                &[
+                    "sh",
+                    "-c",
+                    "printf '\\033[?1h\\033[>3u\\033[>4;2mREADY'; sleep 5",
+                ],
+                None,
+            ))
+            .await
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(wait_text(&session, "READY").await);
+        let modes = session.modes();
+        assert!(modes.application_cursor);
+        assert_eq!(modes.kitty_flags, 3);
+        assert_eq!(modes.modify_other_keys, 2);
+        manager.kill_all().await;
+    }
 
+    #[tokio::test]
+    async fn resize_updates_size_and_bumps_generation() {
+        let manager = SessionManager::new();
+        let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
+        let session = manager.get(&id).unwrap();
+        let before = session.generation();
+        manager.resize_session(&id, 100, 30).unwrap();
+        assert_eq!(
+            session.size(),
+            TermSize {
+                cols: 100,
+                rows: 30
+            }
+        );
+        assert!(session.generation() > before);
+        manager.kill_all().await;
+    }
+
+    #[tokio::test]
+    async fn kill_all_is_concurrent() {
+        let manager = SessionManager::new();
+        for i in 0..4 {
+            manager
+                .create_session(opts(
+                    &["sh", "-c", "trap '' HUP; while :; do sleep 0.05; done"],
+                    Some(&format!("s{i}")),
+                ))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        manager.kill_all().await;
+        // Each needs HUP(100ms)+TERM; serial would be >= 4 * 100ms.
+        assert!(
+            start.elapsed() < Duration::from_millis(350),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(manager.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_sessions_assigns_default_name() {
+        let manager = SessionManager::new();
+        manager
+            .create_session(opts(&["echo", "1"], None))
+            .await
+            .unwrap();
+        manager
+            .create_session(opts(&["echo", "2"], Some("named")))
+            .await
+            .unwrap();
+        let sessions = manager.list_sessions();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions
+            .iter()
+            .any(|s| s.name.as_deref() == Some("default")));
+        assert!(manager.find_by_name("named").is_some());
+        assert_eq!(manager.find_by_name("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_by_id_name_and_default() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(&["echo"], Some("my-session")))
+            .await
+            .unwrap();
+        assert_eq!(manager.resolve_id(Some(&id.0)).unwrap(), id);
+        assert_eq!(manager.resolve_id(Some("my-session")).unwrap(), id);
+        let err = manager.resolve_id(None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SessionNotFound);
+        assert!(err.suggestion.is_some());
+
+        let default = manager.create_session(opts(&["echo"], None)).await.unwrap();
+        assert_eq!(manager.resolve_id(None).unwrap(), default);
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_are_rejected_even_when_exited() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(&["true"], Some("unique-name")))
+            .await
+            .unwrap();
+        manager
+            .get(&id)
+            .unwrap()
+            .wait_exit(deadline(5000))
+            .await
+            .expect("exits");
+        let err = manager
+            .create_session(opts(&["echo"], Some("unique-name")))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_snapshot_data_includes_requested_parts() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(
+                &["sh", "-c", "printf '\\033[31;1mRED\\033[0m\\n'; sleep 1"],
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(wait_text(&manager.get(&id).unwrap(), "RED").await);
         let snapshot = manager
             .get_snapshot_data_with_options(
                 &id,
                 SnapshotOptions {
                     with_elements: false,
-                    with_content_hash: false,
+                    with_content_hash: true,
                     with_rows: true,
                     with_clusters: true,
                 },
                 RenderFeatures::full(),
             )
-            .await
-            .expect("Failed to get snapshot");
-
-        assert!(
-            snapshot.rows.is_some(),
-            "default snapshot should include rows"
-        );
-        assert!(
-            snapshot.clusters.is_some(),
-            "default snapshot should include clusters for ANSI rendering"
-        );
-
-        manager
-            .kill_session(&id)
-            .await
-            .expect("Failed to kill session");
+            .unwrap();
+        assert!(snapshot.rows.is_some());
+        assert!(snapshot.clusters.is_some());
+        assert!(snapshot.content_hash.is_some());
+        manager.kill_all().await;
     }
 }

@@ -1,5 +1,6 @@
 //! Daemon process for managing PTY sessions.
 
+pub mod caller;
 pub mod client;
 pub mod history;
 pub mod input;

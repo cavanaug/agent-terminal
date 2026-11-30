@@ -7,6 +7,7 @@
 use serde::Serialize;
 
 use crate::daemon::query::KeyboardState;
+use crate::daemon::terminal::TerminalEmulator;
 
 /// Mouse reporting mode requested by the program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -44,9 +45,10 @@ pub struct TerminalModes {
 }
 
 impl TerminalModes {
-    pub fn from_parts(screen: &vt100::Screen, keyboard: &KeyboardState) -> Self {
+    pub fn from_parts(emulator: &TerminalEmulator, keyboard: &KeyboardState) -> Self {
+        let screen = emulator.screen();
         Self {
-            application_cursor: screen.application_cursor(),
+            application_cursor: emulator.application_cursor(),
             application_keypad: screen.application_keypad(),
             bracketed_paste: screen.bracketed_paste(),
             mouse_mode: match screen.mouse_protocol_mode() {
@@ -68,6 +70,7 @@ impl TerminalModes {
     }
 
     /// True when the program asked for any mouse reporting.
+    #[allow(dead_code)] // used by the click/scroll redesign (spec §3.6-3.7)
     pub fn mouse_enabled(&self) -> bool {
         self.mouse_mode != MouseMode::None
     }
@@ -76,14 +79,15 @@ impl TerminalModes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::pty::TermSize;
     use crate::daemon::query::TerminalScanner;
 
     fn modes_after(bytes: &[u8]) -> TerminalModes {
-        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut emulator = TerminalEmulator::new(TermSize::default());
         let mut scanner = TerminalScanner::new();
-        parser.process(bytes);
+        emulator.feed(bytes);
         scanner.scan(bytes);
-        TerminalModes::from_parts(parser.screen(), scanner.keyboard())
+        TerminalModes::from_parts(&emulator, scanner.keyboard())
     }
 
     #[test]
