@@ -109,19 +109,33 @@ impl Key {
 
     /// Canonical form of the key, matching the bytes terminals really send:
     ///
+    /// - ASCII control characters become the key that sends them: `\t` → Tab,
+    ///   `\r`/`\n` → Enter, ESC → Escape, DEL → Backspace, NUL → `<C-@>`,
+    ///   0x01..=0x1A → `<C-a>`..`<C-z>`, 0x1C..=0x1F → `<C-\>` `<C-]>` `<C-^>` `<C-_>`.
     /// - ctrl + ASCII letter: the letter is lowercased (`<C-A>` == `<C-a>`);
     ///   an explicit shift is kept (`<C-S-a>`).
-    /// - shift + ASCII letter without ctrl: the letter is uppercased and the
-    ///   shift flag cleared (`<S-a>` == `A`, `<M-S-a>` == `<M-A>`).
-    /// - everything else is unchanged.
+    /// - shift + a cased letter (any script) without ctrl: the letter is
+    ///   uppercased and the shift flag cleared (`<S-a>` == `A`,
+    ///   `<S-é>` == `É`, `<M-S-a>` == `<M-A>`). Letters whose uppercase is not a
+    ///   single character (`ß`) keep the shift flag.
+    /// - everything else is unchanged (shift on a non-letter is kept and is
+    ///   rejected by the legacy encoder).
     pub fn normalized(self) -> Key {
         let mut key = self;
         if let KeyCode::Char(c) = key.code {
-            if c.is_ascii_alphabetic() {
-                if key.mods.ctrl {
+            if let Some((code, ctrl)) = control_char_key(c) {
+                key.code = code;
+                key.mods.ctrl |= ctrl;
+            }
+        }
+        if let KeyCode::Char(c) = key.code {
+            if key.mods.ctrl {
+                if c.is_ascii_alphabetic() {
                     key.code = KeyCode::Char(c.to_ascii_lowercase());
-                } else if key.mods.shift {
-                    key.code = KeyCode::Char(c.to_ascii_uppercase());
+                }
+            } else if key.mods.shift {
+                if let Some(upper) = single_uppercase(c) {
+                    key.code = KeyCode::Char(upper);
                     key.mods.shift = false;
                 }
             }
@@ -154,32 +168,68 @@ impl Key {
     }
 }
 
-/// Renders canonical vim notation: `a`, `A`, `<lt>`, `<CR>`-style names
-/// (`<Enter>`, `<Esc>`, `<BS>`), `<C-S-Up>`. Modifier order is `C`, `S`, `M`, `D`.
-/// The output parses back to the same (normalized) key with [`parse_notation`].
+/// Renders the [normalized](Key::normalized) key in canonical vim notation:
+/// `a`, `A`, `<lt>`, `<Space>`, `<Enter>`, `<Esc>`, `<BS>`, `<C-S-Up>`;
+/// ASCII control characters render as their key (`\t` → `<Tab>`, 0x01 →
+/// `<C-a>`). Modifier order is `C`, `S`, `M`, `D`. The output parses back to
+/// the same normalized key with [`parse_notation`], except for non-ASCII
+/// whitespace/control characters combined with modifiers, which have no
+/// notation.
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.mods.is_empty() {
-            if let KeyCode::Char(c) = self.code {
+        let key = self.normalized();
+        if key.mods.is_empty() {
+            if let KeyCode::Char(c) = key.code {
                 if c != '<' && c != ' ' {
                     return write!(f, "{c}");
                 }
             }
         }
         f.write_str("<")?;
-        if self.mods.ctrl {
+        if key.mods.ctrl {
             f.write_str("C-")?;
         }
-        if self.mods.shift {
+        if key.mods.shift {
             f.write_str("S-")?;
         }
-        if self.mods.alt {
+        if key.mods.alt {
             f.write_str("M-")?;
         }
-        if self.mods.super_ {
+        if key.mods.super_ {
             f.write_str("D-")?;
         }
-        write!(f, "{}>", self.name())
+        write!(f, "{}>", key.name())
+    }
+}
+
+/// The key that sends ASCII control character `c`, and whether ctrl is
+/// implied.
+fn control_char_key(c: char) -> Option<(KeyCode, bool)> {
+    let byte = u8::try_from(c).ok()?;
+    Some(match byte {
+        b'\t' => (KeyCode::Tab, false),
+        b'\r' | b'\n' => (KeyCode::Enter, false),
+        0x1b => (KeyCode::Escape, false),
+        0x7f => (KeyCode::Backspace, false),
+        0x00 => (KeyCode::Char('@'), true),
+        0x01..=0x1a => (KeyCode::Char(char::from(b'a' + byte - 1)), true),
+        0x1c => (KeyCode::Char('\\'), true),
+        0x1d => (KeyCode::Char(']'), true),
+        0x1e => (KeyCode::Char('^'), true),
+        0x1f => (KeyCode::Char('_'), true),
+        _ => return None,
+    })
+}
+
+/// Uppercase of a cased letter, when it is a single character.
+pub(crate) fn single_uppercase(c: char) -> Option<char> {
+    if !(c.is_lowercase() || c.is_uppercase()) {
+        return None;
+    }
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) => Some(u),
+        _ => None,
     }
 }
 
@@ -197,7 +247,8 @@ pub struct KeyboardModes {
     pub application_cursor: bool,
     /// DECKPAM (`\e=`). Currently informational: no keypad keys are modelled.
     pub application_keypad: bool,
-    /// Kitty keyboard protocol flags. Only bit 1 ("disambiguate") is used.
+    /// Kitty keyboard protocol flags. Only bit 1 ("disambiguate") is
+    /// implemented; other bits are ignored.
     pub kitty_flags: u8,
     /// xterm `modifyOtherKeys` level (0, 1 or 2).
     pub modify_other_keys: u8,
@@ -329,6 +380,53 @@ mod tests {
     }
 
     #[test]
+    fn normalization_non_ascii_shift() {
+        let shift = m(false, false, true, false);
+        assert_eq!(
+            Key::new(KeyCode::Char('\u{e9}'), shift).normalized(),
+            Key::char('\u{c9}')
+        );
+        assert_eq!(
+            Key::new(KeyCode::Char('\u{c9}'), shift).normalized(),
+            Key::char('\u{c9}')
+        );
+        // no single-char uppercase: shift is kept
+        let sz = Key::new(KeyCode::Char('\u{df}'), shift).normalized();
+        assert!(sz.mods.shift);
+        // ctrl keeps non-ASCII case as is
+        let ce = Key::new(KeyCode::Char('\u{c9}'), m(true, false, false, false)).normalized();
+        assert_eq!(ce.code, KeyCode::Char('\u{c9}'));
+    }
+
+    #[test]
+    fn normalization_control_chars() {
+        let ctrl = m(true, false, false, false);
+        let cases = [
+            ('\t', Key::plain(KeyCode::Tab)),
+            ('\r', Key::plain(KeyCode::Enter)),
+            ('\n', Key::plain(KeyCode::Enter)),
+            ('\x1b', Key::plain(KeyCode::Escape)),
+            ('\x7f', Key::plain(KeyCode::Backspace)),
+            ('\0', Key::new(KeyCode::Char('@'), ctrl)),
+            ('\x01', Key::new(KeyCode::Char('a'), ctrl)),
+            ('\x08', Key::new(KeyCode::Char('h'), ctrl)),
+            ('\x1a', Key::new(KeyCode::Char('z'), ctrl)),
+            ('\x1c', Key::new(KeyCode::Char('\\'), ctrl)),
+            ('\x1d', Key::new(KeyCode::Char(']'), ctrl)),
+            ('\x1e', Key::new(KeyCode::Char('^'), ctrl)),
+            ('\x1f', Key::new(KeyCode::Char('_'), ctrl)),
+        ];
+        for (c, want) in cases {
+            assert_eq!(Key::char(c).normalized(), want, "{c:?}");
+        }
+        let alt_tab = Key::new(KeyCode::Char('\t'), m(false, true, false, false));
+        assert_eq!(alt_tab.to_string(), "<M-Tab>");
+        let ctrl_tab = Key::new(KeyCode::Char('\t'), ctrl);
+        assert_eq!(ctrl_tab.to_string(), "<C-Tab>");
+        assert_eq!(Key::char('\x01').to_string(), "<C-a>");
+    }
+
+    #[test]
     fn display_canonical() {
         let cases = [
             (Key::char('a'), "a"),
@@ -388,6 +486,63 @@ mod tests {
             };
             assert_eq!(got, key, "{key}");
         }
+    }
+
+    /// Property-style: for every key code (including ASCII control and
+    /// tricky characters) under all 16 modifier combinations, `Display`
+    /// parses back to the normalized key with both parsers.
+    #[test]
+    fn display_round_trip_all_modifier_combinations() {
+        let mut codes: Vec<KeyCode> = vec![
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Escape,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Insert,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+        ];
+        codes.extend((1..=12).map(KeyCode::F));
+        codes.extend((0u8..0x20).map(|b| KeyCode::Char(char::from(b))));
+        codes.extend((0x20u8..0x7f).map(|b| KeyCode::Char(char::from(b))));
+        codes.push(KeyCode::Char('\x7f'));
+        codes.extend(
+            [
+                '\u{e9}', '\u{c9}', '\u{df}', '\u{3b1}', '\u{2713}', '\u{3042}',
+            ]
+            .map(KeyCode::Char),
+        );
+        let mut checked = 0;
+        for code in codes {
+            for bits in 0u8..16 {
+                let mods = m(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                let key = Key::new(code, mods);
+                let want = key.normalized();
+                let shown = key.to_string();
+                let parsed =
+                    parse_notation(&shown).unwrap_or_else(|e| panic!("{key:?} -> {shown:?}: {e}"));
+                let got = match &parsed[..] {
+                    [Input::Key(k)] => *k,
+                    [Input::Text(t)] if t.chars().count() == 1 => {
+                        Key::char(t.chars().next().unwrap())
+                    }
+                    other => panic!("{key:?} -> {shown:?} -> {other:?}"),
+                };
+                assert_eq!(got, want, "notation: {key:?} -> {shown:?}");
+                let pressed = parse_key_token(&shown)
+                    .unwrap_or_else(|e| panic!("press {key:?} -> {shown:?}: {e}"));
+                assert_eq!(pressed, want, "press: {key:?} -> {shown:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 2000);
     }
 
     #[test]

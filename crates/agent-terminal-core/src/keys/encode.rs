@@ -1,6 +1,6 @@
 //! Encoding keys and text to the bytes a terminal would send.
 
-use super::{Input, Key, KeyCode, KeyError, KeyboardModes};
+use super::{single_uppercase, Input, Key, KeyCode, KeyError, KeyboardModes};
 
 /// Bracketed-paste policy for [`encode_literal_text`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -23,7 +23,9 @@ const PASTE_END: &str = "\x1b[201~";
 ///
 /// The key is [normalized](Key::normalized) first. Selection of the encoding:
 ///
-/// 1. kitty keyboard protocol when `kitty_flags & 1` ("disambiguate");
+/// 1. kitty keyboard protocol when `kitty_flags & 1` ("disambiguate"). Only
+///    this flag bit is implemented; other kitty flags are ignored, and when
+///    bit 1 is clear the legacy/modifyOtherKeys path is used;
 /// 2. otherwise legacy xterm encoding;
 /// 3. when legacy cannot express the key and `modify_other_keys >= 1`, the
 ///    xterm form `\e[27;{m};{codepoint}~`. The codepoint is the character as
@@ -32,6 +34,12 @@ const PASTE_END: &str = "\x1b[201~";
 ///
 /// Keys the selected encoding cannot express are rejected with
 /// [`KeyError::UnsupportedCombination`]; modifiers are never dropped.
+///
+/// Deviation from the spec's §2.4 table ("S-other printable → the char
+/// itself"): shift on a character with no uppercase form (`<S-1>`,
+/// `<S-Space>`, `Shift+1`, `<M-S-1>`) is rejected in legacy mode, because the
+/// result would be indistinguishable from the unshifted key. It is encoded as
+/// `\e[27;2;49~` with modifyOtherKeys (level ≥ 1) and `\e[49;2u` with kitty.
 pub fn encode_key(key: &Key, modes: &KeyboardModes) -> Result<Vec<u8>, KeyError> {
     let key = key.normalized();
     if let KeyCode::F(n) = key.code {
@@ -216,39 +224,32 @@ fn encode_legacy(key: &Key, modes: &KeyboardModes) -> Result<Vec<u8>, KeyError> 
 }
 
 fn legacy_char(key: &Key, c: char) -> Result<Vec<u8>, KeyError> {
+    // `key` is normalized: shift without ctrl only remains on characters
+    // without a single-character uppercase form, and ctrl letters are
+    // lowercase ASCII.
     let mods = key.mods;
-    if !mods.ctrl {
-        let c = if mods.shift && c.is_ascii_alphabetic() {
-            c.to_ascii_uppercase()
-        } else {
-            c
-        };
-        return Ok(c.to_string().into_bytes());
-    }
-    if c.is_ascii_alphabetic() {
-        let lower = c.to_ascii_lowercase();
-        if mods.shift || c.is_ascii_uppercase() {
+    if mods.shift {
+        let reason = if !mods.ctrl {
+            format!("indistinguishable from {} in legacy encoding", Key::char(c))
+        } else if c.is_ascii_alphabetic() {
             let plain = Key::new(
-                KeyCode::Char(lower),
+                KeyCode::Char(c),
                 super::Mods {
                     ctrl: true,
                     ..super::Mods::NONE
                 },
             );
-            return Err(unsupported(
-                key,
-                format!("indistinguishable from {plain} in legacy encoding"),
-            ));
-        }
-        return Ok(vec![lower as u8 - b'a' + 1]);
+            format!("indistinguishable from {plain} in legacy encoding")
+        } else {
+            "ctrl+shift on a non-letter has no legacy encoding".to_string()
+        };
+        return Err(unsupported(key, reason));
     }
-    if mods.shift {
-        return Err(unsupported(
-            key,
-            "ctrl+shift on a non-letter has no legacy encoding",
-        ));
+    if !mods.ctrl {
+        return Ok(c.to_string().into_bytes());
     }
     let byte = match c {
+        'a'..='z' => c as u8 - b'a' + 1,
         '@' | '2' | ' ' => 0x00,
         '[' | '3' => 0x1b,
         '\\' | '4' => 0x1c,
@@ -275,11 +276,12 @@ fn modify_other_keys(key: &Key) -> Option<Vec<u8>> {
             if c.is_uppercase() {
                 mods.shift = true;
             }
-            if mods.shift && c.is_ascii_alphabetic() {
-                u32::from(c.to_ascii_uppercase())
+            let typed = if mods.shift {
+                single_uppercase(c).unwrap_or(c)
             } else {
-                u32::from(c)
-            }
+                c
+            };
+            u32::from(typed)
         }
         KeyCode::Enter => 13,
         KeyCode::Tab => 9,
@@ -290,7 +292,9 @@ fn modify_other_keys(key: &Key) -> Option<Vec<u8>> {
     Some(format!("\x1b[27;{};{cp}~", mods.param()).into_bytes())
 }
 
-/// kitty keyboard protocol, "disambiguate escape codes" (flag 1).
+/// kitty keyboard protocol, "disambiguate escape codes" (flag 1). The other
+/// progressive-enhancement flags (report event types, alternate keys, all
+/// keys as escape codes, associated text) are not implemented.
 fn encode_kitty(key: &Key, modes: &KeyboardModes) -> Vec<u8> {
     if let Some(bytes) = encode_special(key, modes) {
         return bytes;
@@ -305,21 +309,14 @@ fn encode_kitty(key: &Key, modes: &KeyboardModes) -> Vec<u8> {
     };
     match key.code {
         KeyCode::Escape => csi_u(27, mods),
-        KeyCode::Char(c) if mods.ctrl || mods.alt || mods.super_ => {
+        KeyCode::Char(c) if !mods.is_empty() => {
             let base = kitty_base(c);
             if base != c {
                 mods.shift = true;
             }
             csi_u(u32::from(base), mods)
         }
-        KeyCode::Char(c) => {
-            let c = if mods.shift && c.is_ascii_alphabetic() {
-                c.to_ascii_uppercase()
-            } else {
-                c
-            };
-            c.to_string().into_bytes()
-        }
+        KeyCode::Char(c) => c.to_string().into_bytes(),
         KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace if !mods.is_empty() => {
             let cp = match key.code {
                 KeyCode::Enter => 13,
@@ -330,7 +327,20 @@ fn encode_kitty(key: &Key, modes: &KeyboardModes) -> Vec<u8> {
         }
         KeyCode::Enter => b"\r".to_vec(),
         KeyCode::Tab => b"\t".to_vec(),
-        _ => vec![0x7f],
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End
+        | KeyCode::Insert
+        | KeyCode::Delete
+        | KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::F(_) => {
+            unreachable!("navigation and function keys are handled by encode_special")
+        }
     }
 }
 
@@ -419,8 +429,8 @@ mod tests {
                 ("a", b"a"),
                 ("A", b"A"),
                 ("<S-a>", b"A"),
-                ("<S-1>", b"1"),
-                ("<S-Space>", b" "),
+                ("<S-\u{e9}>", "\u{c9}".as_bytes()),
+                ("<M-S-\u{e9}>", "\x1b\u{c9}".as_bytes()),
                 ("<Space>", b" "),
                 ("<x>", b"x"),
                 ("\u{e9}", "\u{e9}".as_bytes()),
@@ -609,6 +619,11 @@ mod tests {
                 "<S-BS>",
                 "<C-S-BS>",
                 "<C-S-2>",
+                "<S-1>",
+                "<S-Space>",
+                "<M-S-1>",
+                "<S-.>",
+                "<S-\u{df}>",
             ],
         );
     }
@@ -641,6 +656,10 @@ mod tests {
                 ("<C-Esc>", b"\x1b[27;5;27~"),
                 ("<S-BS>", b"\x1b[27;2;127~"),
                 ("<C-\u{e9}>", b"\x1b[27;5;233~"),
+                ("<S-1>", b"\x1b[27;2;49~"),
+                ("<M-S-1>", b"\x1b[27;4;49~"),
+                ("<S-Space>", b"\x1b[27;2;32~"),
+                ("<D-A>", b"\x1b[27;10;65~"),
                 // accepted by legacy: unchanged
                 ("<C-a>", b"\x01"),
                 ("<M-a>", b"\x1ba"),
@@ -662,6 +681,7 @@ mod tests {
                 ("<C-S-c>", b"\x1b[27;6;67~"),
                 ("<C-S-A>", b"\x1b[27;6;65~"),
                 ("<M-C-S-c>", b"\x1b[27;8;67~"),
+                ("<S-1>", b"\x1b[27;2;49~"),
                 ("<C-a>", b"\x01"),
                 ("<S-Enter>", b"\x1b[27;2;13~"),
             ],
@@ -697,7 +717,10 @@ mod tests {
                 ("<M-BS>", b"\x1b[127;3u"),
                 ("a", b"a"),
                 ("<S-a>", b"A"),
-                ("<S-1>", b"1"),
+                ("<S-1>", b"\x1b[49;2u"),
+                ("<M-S-1>", b"\x1b[49;4u"),
+                ("<S-Space>", b"\x1b[32;2u"),
+                ("<S-\u{e9}>", "\u{c9}".as_bytes()),
                 ("<Space>", b" "),
                 ("<Up>", b"\x1b[A"),
                 ("<C-Up>", b"\x1b[1;5A"),
@@ -730,6 +753,19 @@ mod tests {
         let err = encode_key(&Key::plain(KeyCode::F(13)), &LEGACY).unwrap_err();
         assert!(matches!(err, KeyError::InvalidToken { .. }));
         assert!(encode_key(&Key::plain(KeyCode::F(0)), &KITTY).is_err());
+    }
+
+    #[test]
+    fn control_chars_encode_as_their_keys() {
+        assert_eq!(encode_key(&Key::char('\n'), &LEGACY).unwrap(), b"\r");
+        assert_eq!(encode_key(&Key::char('\t'), &LEGACY).unwrap(), b"\t");
+        assert_eq!(encode_key(&Key::char('\x01'), &LEGACY).unwrap(), b"\x01");
+        assert_eq!(
+            encode_key(&Key::char('\x01'), &KITTY).unwrap(),
+            b"\x1b[97;5u"
+        );
+        assert_eq!(encode_key(&Key::char('\x1b'), &KITTY).unwrap(), b"\x1b[27u");
+        assert_eq!(encode_key(&Key::char('\x7f'), &LEGACY).unwrap(), b"\x7f");
     }
 
     #[test]
