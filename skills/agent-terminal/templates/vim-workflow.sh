@@ -1,63 +1,35 @@
-#!/bin/bash
-# Template: Edit a file with vim
-# Creates/edits a file, writes content, saves and exits
+#!/usr/bin/env bash
+# Template: edit a file with vim, save it, and confirm vim exited cleanly.
 #
-# Usage: ./vim-workflow.sh <filepath> [content]
+# Usage: ./vim-workflow.sh FILE [CONTENT]
 # Example: ./vim-workflow.sh /tmp/hello.txt "Hello, World!"
-
 set -euo pipefail
 
-FILE_PATH="${1:?Usage: $0 <filepath> [content]}"
+FILE="${1:?usage: $0 FILE [CONTENT]}"
 CONTENT="${2:-}"
-SESSION_NAME="vim-editor"
+S="vim-$$"
 
-echo "Editing: $FILE_PATH"
+trap 'agent-terminal close "$S" >/dev/null 2>&1 || true' EXIT
 
-# 1. Spawn vim with the file
-agent-terminal spawn --name "$SESSION_NAME" vim "$FILE_PATH"
+# Everything after -- is the program; -u NONE keeps the user's vimrc out of it.
+agent-terminal spawn --name "$S" -- vim -u NONE -N "$FILE" >/dev/null
 
-# 2. Wait for vim to be ready (shows filename or new file indicator)
-FILENAME=$(basename "$FILE_PATH")
-agent-terminal wait -s "$SESSION_NAME" "$FILENAME" -t 10000 || \
-  agent-terminal wait -s "$SESSION_NAME" "VIM" -t 5000
+# Ready when the file name shows in the message line.
+agent-terminal wait -s "$S" "$(basename "$FILE")" -t 10000
 
-echo "Vim ready"
-
-# 3. If content provided, enter insert mode and type it
 if [ -n "$CONTENT" ]; then
-  echo "Writing content..."
-  
-  # Enter insert mode
-  agent-terminal press -s "$SESSION_NAME" i
-  
-  # Type the content
-  agent-terminal type -s "$SESSION_NAME" "$CONTENT"
-  
-  # Exit insert mode
-  agent-terminal press -s "$SESSION_NAME" Escape
-  
-  echo "Content written"
+  agent-terminal press -s "$S" i              # insert mode
+  agent-terminal type -s "$S" "$CONTENT"     # literal text: no <…> or \ processing
+  agent-terminal press -s "$S" Escape --settle 100
 fi
 
-# 4. Save and quit
-echo "Saving and quitting..."
-agent-terminal type -s "$SESSION_NAME" ":wq"
-agent-terminal press -s "$SESSION_NAME" Enter
+# Save and quit, then wait for the process to end.
+agent-terminal send -s "$S" ':wq<CR>'
+agent-terminal wait -s "$S" --exit -t 5000
 
-# 5. Wait briefly for vim to exit
-sleep 0.5
+# The exit code is in the JSON envelope.
+code="$(agent-terminal --json snapshot -s "$S" | jq -r '.data.exit_code')"
+[ "$code" = "0" ] || { echo "vim exited with $code" >&2; exit 1; }
 
-# 6. Check if session is still alive (it shouldn't be)
-if agent-terminal list-sessions 2>/dev/null | grep -q "$SESSION_NAME"; then
-  echo "Warning: vim session still active, killing..."
-  agent-terminal kill -s "$SESSION_NAME"
-fi
-
-echo "Done. File saved: $FILE_PATH"
-
-# Optionally verify content
-if [ -f "$FILE_PATH" ]; then
-  echo "--- File contents ---"
-  cat "$FILE_PATH"
-  echo "--- End ---"
-fi
+echo "Saved $FILE:"
+cat "$FILE"
