@@ -661,19 +661,18 @@ async fn wait_for_socket_removal(paths: &RuntimePaths) {
     }
 }
 
-/// How an option of `spawn` or a global option is used, per clap's own
-/// definition: `Some(true)` takes a value, `Some(false)` is a flag, `None`
-/// is unknown.
-fn option_takes_value(name: &str, in_spawn: bool) -> Option<bool> {
+/// How a global option, or an option of `subcommand`, is used per clap's
+/// own definition: `Some(true)` takes a value, `Some(false)` is a flag,
+/// `None` is unknown. `name` is `--long` or `-s` (without any `=value`).
+pub fn option_takes_value(name: &str, subcommand: Option<&str>) -> Option<bool> {
     let cli = Cli::command();
-    let spawn = cli.find_subcommand("spawn").expect("spawn subcommand");
-    let globals = cli.get_arguments();
-    let scoped = in_spawn
-        .then(|| spawn.get_arguments())
-        .into_iter()
-        .flatten();
-    let result = globals
-        .chain(scoped)
+    let scoped: Vec<clap::Arg> = subcommand
+        .and_then(|sub| cli.find_subcommand(sub))
+        .map(|sub| sub.get_arguments().cloned().collect())
+        .unwrap_or_default();
+    let found = cli
+        .get_arguments()
+        .chain(scoped.iter())
         .find(|arg| match name.strip_prefix("--") {
             Some(long) => arg.get_long() == Some(long),
             None => {
@@ -682,7 +681,7 @@ fn option_takes_value(name: &str, in_spawn: bool) -> Option<bool> {
             }
         })
         .map(|arg| arg.get_action().takes_values());
-    result
+    found
 }
 
 /// If `argv` is a `spawn` whose command was not preceded by `--`, the
@@ -704,7 +703,7 @@ pub fn spawn_missing_separator(argv: &[String]) -> Option<ApiError> {
                 Some((name, _)) => (name, true),
                 None => (arg, false),
             };
-            i += match option_takes_value(name, in_spawn) {
+            i += match option_takes_value(name, in_spawn.then_some("spawn")) {
                 Some(true) if inline_value => 1,
                 Some(true) => 2,
                 Some(false) if !inline_value => 1,

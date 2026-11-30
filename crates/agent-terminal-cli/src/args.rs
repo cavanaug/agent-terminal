@@ -673,8 +673,14 @@ pub struct BatchArgs {
     #[arg(long)]
     pub keep_going: bool,
 
-    /// Steps: command lines or JSON argv arrays [default: read from stdin]
-    #[arg(value_name = "STEP")]
+    /// Steps: command lines or JSON argv arrays [default: read from stdin].
+    /// Everything from the first step on is a step, even when it starts
+    /// with '-'.
+    #[arg(
+        value_name = "STEP",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
     pub steps: Vec<String>,
 }
 

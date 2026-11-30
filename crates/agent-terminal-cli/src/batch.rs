@@ -13,6 +13,61 @@ use crate::commands::{self, Connection};
 use crate::daemon::paths::{self, RuntimePaths};
 use crate::output::{self, to_json, OutputMode, Success};
 
+/// `argv` with a `--` inserted before the first `batch` step, so a step that
+/// starts with `-` (`"-s web snapshot"`) or looks like an option with a value
+/// (`"--session=x ls"`) is never taken as one of batch's own options. Only
+/// exact option tokens (`--keep-going` and globals, with their values) before
+/// it stay options. Returns `argv` unchanged if it is not a `batch` command
+/// line, already has a `--`, or asks for help.
+pub fn separate_steps(argv: &[String]) -> Vec<String> {
+    let unchanged = || argv.to_vec();
+    let mut i = 1;
+    let mut in_batch = false;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" || matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return unchanged();
+        }
+        let option = arg.starts_with('-') && !arg.chars().any(char::is_whitespace);
+        if option {
+            let (name, inline_value) = match arg.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (arg, false),
+            };
+            let shape = commands::option_takes_value(name, in_batch.then_some("batch"));
+            match shape {
+                Some(true) if inline_value => {
+                    i += 1;
+                    continue;
+                }
+                Some(true) => {
+                    i += 2;
+                    continue;
+                }
+                Some(false) if !inline_value => {
+                    i += 1;
+                    continue;
+                }
+                // Not one of batch's options: the first step.
+                _ if in_batch => {}
+                _ => return unchanged(),
+            }
+        } else if !in_batch {
+            if arg != "batch" {
+                return unchanged();
+            }
+            in_batch = true;
+            i += 1;
+            continue;
+        }
+        let mut out = argv[..i].to_vec();
+        out.push("--".to_string());
+        out.extend_from_slice(&argv[i..]);
+        return out;
+    }
+    unchanged()
+}
+
 /// A parsed step.
 #[derive(Debug)]
 pub enum Step {
@@ -205,6 +260,59 @@ mod tests {
         argv.extend_from_slice(args);
         argv.push("batch");
         Cli::try_parse_from(argv).unwrap()
+    }
+
+    fn sv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn steps_are_separated_from_batch_options() {
+        let sep = |a: &[&str]| separate_steps(&sv(a));
+        assert_eq!(
+            sep(&["at", "--json", "batch", "-s nope snapshot"]),
+            sv(&["at", "--json", "batch", "--", "-s nope snapshot"])
+        );
+        assert_eq!(
+            sep(&[
+                "at",
+                "batch",
+                "--keep-going",
+                "-s",
+                "w",
+                "--session=x ls",
+                "ls"
+            ]),
+            sv(&[
+                "at",
+                "batch",
+                "--keep-going",
+                "-s",
+                "w",
+                "--",
+                "--session=x ls",
+                "ls"
+            ])
+        );
+        assert_eq!(
+            sep(&["at", "batch", "ls", "--keep-going"]),
+            sv(&["at", "batch", "--", "ls", "--keep-going"])
+        );
+        for unchanged in [
+            &["at", "batch"][..],
+            &["at", "batch", "--keep-going"],
+            &["at", "batch", "--", "ls"],
+            &["at", "batch", "--help"],
+            &["at", "ls", "-s nope"],
+            &["at", "-s", "batch", "ls"],
+        ] {
+            assert_eq!(sep(unchanged), sv(unchanged));
+        }
+        let cli = Cli::try_parse_from(sep(&["at", "batch", "-s nope snapshot"])).unwrap();
+        match cli.command {
+            Commands::Batch(args) => assert_eq!(args.steps, sv(&["-s nope snapshot"])),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn paths() -> RuntimePaths {

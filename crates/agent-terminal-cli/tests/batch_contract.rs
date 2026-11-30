@@ -166,6 +166,18 @@ fn stops_at_the_first_failure_with_its_exit_code() {
 }
 
 #[test]
+fn steps_starting_with_a_dash_are_steps() {
+    let sb = Sandbox::new();
+    let out = sb.run(&["--json", "batch", "-s nope snapshot"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        value["data"]["steps"][0]["error"]["code"],
+        "SESSION_NOT_FOUND"
+    );
+}
+
+#[test]
 fn keep_going_runs_the_remaining_steps() {
     let sb = Sandbox::new();
     let out = sb.run(&[
