@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -47,10 +48,55 @@ pub struct SpawnedPty {
     pub pid: Option<u32>,
 }
 
+/// Serialises `spawn_command`: portable-pty's `CommandBuilder::as_command`
+/// may call the non-thread-safe `getpwuid()`, whose static buffer concurrent
+/// spawns would otherwise corrupt.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// The current user's home directory and login shell from the passwd
+/// database (via the re-entrant `getpwuid_r`), looked up once.
+fn passwd_defaults() -> &'static (Option<String>, Option<String>) {
+    static DEFAULTS: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: zeroed passwd is a valid out-parameter for getpwuid_r.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: all pointers are valid for the duration of the call and
+        // `buf.len()` is the size of `buf`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc != 0 || result.is_null() {
+            return (None, None);
+        }
+        let field = |ptr: *const libc::c_char| {
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: getpwuid_r succeeded, so non-null fields point at
+            // nul-terminated strings inside `buf`.
+            let s = unsafe { std::ffi::CStr::from_ptr(ptr) };
+            s.to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        (field(pwd.pw_dir), field(pwd.pw_shell))
+    })
+}
+
 /// Spawn `command` on a new PTY of `size`.
 ///
-/// The child gets exactly `env` (the daemon's own environment is not
-/// inherited) and runs in `cwd` when given. The slave side is closed in the
+/// The child gets `env` (the daemon's own environment is not inherited),
+/// plus `HOME` and `SHELL` from the passwd database when `env` lacks them,
+/// and runs in `cwd` when given. The slave side is closed in the
 /// daemon before returning so the reader sees EOF once the child (and any
 /// process sharing its terminal) has gone.
 pub fn spawn_pty(
@@ -73,14 +119,24 @@ pub fn spawn_pty(
     for (key, value) in env {
         cmd.env(key, value);
     }
+    let (home, shell) = passwd_defaults();
+    for (key, default) in [("HOME", home), ("SHELL", shell)] {
+        if let Some(value) = default {
+            if !env.iter().any(|(k, _)| k == key) {
+                cmd.env(key, value);
+            }
+        }
+    }
     if let Some(dir) = cwd {
         cmd.cwd(dir);
     }
 
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .context("Failed to spawn command")?;
+    let child = {
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        pair.slave
+            .spawn_command(cmd)
+            .context("Failed to spawn command")?
+    };
     drop(pair.slave);
 
     let master_fd = pair
@@ -300,7 +356,7 @@ mod tests {
             &[
                 "sh".into(),
                 "-c".into(),
-                "echo \"v=$AT_PTY_TEST h=${HOME:-unset}\"; pwd".into(),
+                "echo \"v=$AT_PTY_TEST u=${USER:-unset}\"; pwd".into(),
             ],
             TermSize::default(),
             Some("/tmp"),
@@ -308,8 +364,27 @@ mod tests {
         )
         .expect("spawn");
         let out = read_until(&mut pty.reader, "tmp");
-        assert!(out.contains("v=given h=unset"), "{out:?}");
+        assert!(out.contains("v=given u=unset"), "{out:?}");
         assert!(out.contains("tmp"), "{out:?}");
+        wait_pid_blocking(pty.pid.unwrap());
+    }
+
+    #[test]
+    fn spawn_fills_missing_home_and_shell() {
+        let mut pty = spawn_pty(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "echo \"h=${HOME:-unset} s=${SHELL:-unset} end\"".into(),
+            ],
+            TermSize::default(),
+            None,
+            &path_env(),
+        )
+        .expect("spawn");
+        let out = read_until(&mut pty.reader, "end");
+        assert!(!out.contains("h=unset"), "{out:?}");
+        assert!(!out.contains("s=unset"), "{out:?}");
         wait_pid_blocking(pty.pid.unwrap());
     }
 

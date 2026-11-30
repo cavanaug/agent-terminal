@@ -1207,8 +1207,11 @@ mod tests {
             command: command.iter().map(|s| s.to_string()).collect(),
             name: name.map(str::to_string),
             size: TermSize::default(),
-            cwd: None,
-            env: vec![],
+            cwd: Some("/".into()),
+            env: vec![
+                ("HOME".into(), "/".into()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
             term: "xterm-256color".into(),
             colorterm: None,
         }
