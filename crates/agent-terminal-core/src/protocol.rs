@@ -23,7 +23,7 @@ fn default_true() -> bool {
 
 /// Version of the CLI <-> daemon wire protocol. Bump on any incompatible
 /// change to [`Request`], [`Command`] or [`Response`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A request from CLI to daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,7 +658,7 @@ mod tests {
         let request = Request::new("1", Command::Hello);
         assert_eq!(request.v, PROTOCOL_VERSION);
         let json = serde_json::to_string(&request).unwrap();
-        assert_eq!(json, r#"{"v":1,"id":"1","command":{"action":"hello"}}"#);
+        assert_eq!(json, r#"{"v":2,"id":"1","command":{"action":"hello"}}"#);
     }
 
     #[test]

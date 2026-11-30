@@ -470,10 +470,21 @@ async fn hello_is_always_answered_and_old_versions_are_rejected() {
         agent_terminal_core::error::ErrorCode::ProtocolMismatch
     );
 
+    let v1 = roundtrip(
+        &mut r,
+        &mut w,
+        r#"{"v":1,"id":"p","command":{"action":"list_sessions"}}"#,
+    )
+    .await;
+    assert_eq!(
+        v1.error.unwrap().code,
+        agent_terminal_core::error::ErrorCode::ProtocolMismatch
+    );
+
     let current = roundtrip(
         &mut r,
         &mut w,
-        r#"{"v":1,"id":"c","command":{"action":"list_sessions"}}"#,
+        r#"{"v":2,"id":"c","command":{"action":"list_sessions"}}"#,
     )
     .await;
     assert!(current.success);
