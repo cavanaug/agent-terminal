@@ -442,7 +442,7 @@ impl ObserveArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct SendArgs {
-    /// Input in vim notation (several arguments are concatenated)
+    /// Input in vim notation (several arguments are concatenated with no separator)
     #[arg(required = true, num_args = 1.., value_name = "STR")]
     pub input: Vec<String>,
 
@@ -497,10 +497,13 @@ pub struct ClickArgs {
     #[arg(long, value_name = "STR", conflicts_with = "target")]
     pub text: Option<String>,
 
-    /// Which occurrence of --text (1-based)
-    #[arg(long, value_name = "N", default_value_t = 1, requires = "text",
-          value_parser = clap::value_parser!(u32).range(1..))]
-    pub nth: u32,
+    /// Which occurrence of --text (1-based) [default: 1]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub nth: Option<u32>,
 
     /// Mouse button
     #[arg(long, value_enum, default_value_t = MouseButton::Left)]
@@ -520,8 +523,11 @@ impl ClickArgs {
         if let Some(text) = &self.text {
             return Ok(ClickTarget::Text {
                 text: text.clone(),
-                nth: self.nth,
+                nth: self.nth.unwrap_or(1),
             });
+        }
+        if self.nth.is_some() {
+            return Err("--nth needs --text".to_string());
         }
         match self.target.as_slice() {
             [one] if one.starts_with('@') => Ok(ClickTarget::Ref {
@@ -875,6 +881,89 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn send_and_observe_flags() {
+        match parse(&[
+            "send",
+            "a",
+            "<CR>",
+            "--until",
+            "x",
+            "--settle",
+            "50",
+            "-t",
+            "900",
+            "--snapshot",
+        ])
+        .command
+        {
+            Commands::Send(args) => {
+                assert_eq!(args.input.concat(), "a<CR>");
+                let observe = args.observe.to_observe(true);
+                assert_eq!(observe.until.as_deref(), Some("x"));
+                assert_eq!(observe.settle_ms, Some(50));
+                assert_eq!(observe.timeout_ms, Some(900));
+                assert_eq!(observe.snapshot, Some(SnapshotFormat::Json));
+            }
+            other => panic!("{other:?}"),
+        }
+        parse_err(&["send", "a", "--until", "x", "--until-change"]);
+        parse_err(&["send", "a", "--until-regex", "x", "--until-change"]);
+        parse_err(&["press", "a", "--repeat", "0"]);
+        match parse(&["type", "a", "b", "--paste", "never"]).command {
+            Commands::Type(args) => assert_eq!(args.paste, PasteMode::Never),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn click_targets() {
+        let target = |args: &[&str]| match parse(args).command {
+            Commands::Click(c) => c.target(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            target(&["click", "3", "4"]),
+            Ok(ClickTarget::Cell { row: 3, col: 4 })
+        );
+        assert_eq!(
+            target(&["click", "@e2"]),
+            Ok(ClickTarget::Ref {
+                reference: "@e2".into()
+            })
+        );
+        assert_eq!(
+            target(&["click", "--text", "OK", "--nth", "2"]),
+            Ok(ClickTarget::Text {
+                text: "OK".into(),
+                nth: 2
+            })
+        );
+        assert!(target(&["click", "3"]).is_err());
+        assert!(target(&["click", "a", "b"]).is_err());
+        parse_err(&["click"]);
+        parse_err(&["click", "1", "2", "--text", "x"]);
+        assert!(target(&["click", "1", "2", "--nth", "2"]).is_err());
+    }
+
+    #[test]
+    fn wait_conditions() {
+        let condition = |args: &[&str]| match parse(args).command {
+            Commands::Wait(w) => w.condition(),
+            other => panic!("{other:?}"),
+        };
+        let c = condition(&["wait", "--change"]);
+        assert!(c.change && c.change_from.is_none());
+        let c = condition(&["wait", "--change", "0123456789abcdef", "-t", "5"]);
+        assert_eq!(c.change_from.as_deref(), Some("0123456789abcdef"));
+        let c = condition(&["wait", "-r", "a+", "--gone", "--stable", "10"]);
+        assert_eq!(c.regex.as_deref(), Some("a+"));
+        assert!(c.gone);
+        assert_eq!(c.stable_ms, Some(10));
+        assert!(condition(&["wait", "--exit"]).exit);
+        assert_eq!(condition(&["wait", "P> "]).text.as_deref(), Some("P> "));
     }
 
     #[test]
