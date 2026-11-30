@@ -32,7 +32,8 @@ the migration table below. The agent guide is now built into the binary:
   7 unsupported).
 - **Runtime**: daemon instances (`--instance`), private runtime dir under
   `$XDG_RUNTIME_DIR`, race-free start-up, logs in `{runtime}/{instance}.log`,
-  protocol version check. Spawned programs inherit the caller's environment
+  protocol version check (a still-running 0.2 daemon is reported as
+  `PROTOCOL_MISMATCH`, never killed: stop it with the old binary). Spawned programs inherit the caller's environment
   and working directory (`--env`, `--clean-env`, `--cwd`).
 
 ### Breaking changes
