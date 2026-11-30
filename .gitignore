@@ -25,6 +25,7 @@ AGENTS.md
 # Internal docs (not for public repo); ADRs and design specs are public
 docs/*
 !docs/adr/
+!docs/agents/
 !docs/superpowers/
 TODO*.md
 
