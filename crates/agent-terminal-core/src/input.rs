@@ -668,7 +668,13 @@ mod tests {
 
     #[test]
     fn preferred_key_invalid_tokens_still_fail_cleanly() {
-        for invalid in ["Control", "Control+", "Meta+", "Option+", "ArrowUp DefinitelyNotAKey"] {
+        for invalid in [
+            "Control",
+            "Control+",
+            "Meta+",
+            "Option+",
+            "ArrowUp DefinitelyNotAKey",
+        ] {
             assert!(
                 parse_key_sequence(invalid, false).is_none(),
                 "{invalid:?} should still be rejected"

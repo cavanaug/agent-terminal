@@ -268,7 +268,10 @@ mod tests {
 
         let json = serde_json::to_string(&cmd).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value.get("workspace"), Some(&serde_json::json!("/tmp/workspace")));
+        assert_eq!(
+            value.get("workspace"),
+            Some(&serde_json::json!("/tmp/workspace"))
+        );
 
         let cmd2: Command = serde_json::from_str(&json).unwrap();
         assert_eq!(cmd, cmd2);
@@ -370,7 +373,9 @@ mod tests {
         .expect("snapshot command should deserialize");
 
         match command {
-            Command::Snapshot { render_features, .. } => {
+            Command::Snapshot {
+                render_features, ..
+            } => {
                 assert_eq!(render_features, RenderFeatures::full());
             }
             other => panic!("expected snapshot command, got {other:?}"),

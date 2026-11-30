@@ -240,6 +240,7 @@ impl SessionManager {
     /// - Spawn fails
     ///
     /// If `cwd` is provided, the spawned process runs in that directory.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_session(
         &self,
         command: Vec<String>,

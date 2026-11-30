@@ -175,11 +175,7 @@ fn index_elements(elements: Vec<Element>) -> BTreeMap<(u16, u16, &'static str), 
         .into_iter()
         .map(|element| {
             (
-                (
-                    element.row,
-                    element.col,
-                    element_kind_name(element.kind),
-                ),
+                (element.row, element.col, element_kind_name(element.kind)),
                 element,
             )
         })
@@ -248,14 +244,18 @@ mod tests {
     fn compute_snapshot_diff_reports_row_and_element_changes() {
         let before = state(
             &["status: idle", "[ ] enabled"],
-            vec![Element::new(ElementKind::Toggle, 1, 0, 3, "[ ]".to_string(), 1.0)
-                .with_checked(false)],
+            vec![
+                Element::new(ElementKind::Toggle, 1, 0, 3, "[ ]".to_string(), 1.0)
+                    .with_checked(false),
+            ],
             Some(1),
         );
         let after = state(
             &["status: done", "[x] enabled"],
-            vec![Element::new(ElementKind::Toggle, 1, 0, 3, "[x]".to_string(), 1.0)
-                .with_checked(true)],
+            vec![
+                Element::new(ElementKind::Toggle, 1, 0, 3, "[x]".to_string(), 1.0)
+                    .with_checked(true),
+            ],
             Some(2),
         );
 

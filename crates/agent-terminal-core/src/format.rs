@@ -46,29 +46,49 @@ pub struct RenderFeatures {
 impl Default for RenderFeatures {
     /// Default: all features enabled (text + style + color).
     fn default() -> Self {
-        Self { text: true, style: true, color: true }
+        Self {
+            text: true,
+            style: true,
+            color: true,
+        }
     }
 }
 
 impl RenderFeatures {
     /// All features enabled (text + style + color).
     pub fn full() -> Self {
-        Self { text: true, style: true, color: true }
+        Self {
+            text: true,
+            style: true,
+            color: true,
+        }
     }
 
     /// Text only — no style or color data.
     pub fn text_only() -> Self {
-        Self { text: true, style: false, color: false }
+        Self {
+            text: true,
+            style: false,
+            color: false,
+        }
     }
 
     /// Text + style attributes, no color.
     pub fn text_and_style() -> Self {
-        Self { text: true, style: true, color: false }
+        Self {
+            text: true,
+            style: true,
+            color: false,
+        }
     }
 
     /// Text + color, no style attributes.
     pub fn text_and_color() -> Self {
-        Self { text: true, style: false, color: true }
+        Self {
+            text: true,
+            style: false,
+            color: true,
+        }
     }
 
     /// Parse from a comma-separated feature string (e.g. "text,style,color").
@@ -76,14 +96,31 @@ impl RenderFeatures {
     /// Valid tokens: `text`, `style`, `color`.
     /// Returns an error string for unknown tokens or if no valid tokens were found.
     pub fn parse(s: &str) -> Result<Self, String> {
-        let mut features = Self { text: false, style: false, color: false };
+        let mut features = Self {
+            text: false,
+            style: false,
+            color: false,
+        };
         let mut any = false;
         for token in s.split(',').map(str::trim) {
             match token {
-                "text"  => { features.text  = true; any = true; }
-                "style" => { features.style = true; any = true; }
-                "color" => { features.color = true; any = true; }
-                other   => return Err(format!("unknown render feature: '{other}' (valid: text, style, color)")),
+                "text" => {
+                    features.text = true;
+                    any = true;
+                }
+                "style" => {
+                    features.style = true;
+                    any = true;
+                }
+                "color" => {
+                    features.color = true;
+                    any = true;
+                }
+                other => {
+                    return Err(format!(
+                        "unknown render feature: '{other}' (valid: text, style, color)"
+                    ))
+                }
             }
         }
         if !any {
@@ -97,8 +134,12 @@ impl RenderFeatures {
     /// Serialize as a comma-separated feature string for display/protocol use.
     pub fn to_feature_string(self) -> String {
         let mut parts = vec!["text"]; // text is always present
-        if self.style { parts.push("style"); }
-        if self.color { parts.push("color"); }
+        if self.style {
+            parts.push("style");
+        }
+        if self.color {
+            parts.push("color");
+        }
         parts.join(",")
     }
 }
@@ -139,8 +180,8 @@ impl From<RenderFeatures> for RenderMode {
     fn from(f: RenderFeatures) -> Self {
         match (f.style, f.color) {
             (false, false) => RenderMode::Basic,
-            (true,  false) => RenderMode::Styled,
-            (_,     true)  => RenderMode::Color,
+            (true, false) => RenderMode::Styled,
+            (_, true) => RenderMode::Color,
         }
     }
 }
@@ -148,9 +189,9 @@ impl From<RenderFeatures> for RenderMode {
 impl From<RenderMode> for RenderFeatures {
     fn from(m: RenderMode) -> Self {
         match m {
-            RenderMode::Basic  => RenderFeatures::text_only(),
+            RenderMode::Basic => RenderFeatures::text_only(),
             RenderMode::Styled => RenderFeatures::text_and_style(),
-            RenderMode::Color  => RenderFeatures::full(),
+            RenderMode::Color => RenderFeatures::full(),
         }
     }
 }
@@ -181,11 +222,21 @@ pub struct ColorMapEntry {
 #[must_use]
 pub fn compact_style(style: &CellStyle) -> Value {
     let mut map = serde_json::Map::new();
-    if style.bold      { map.insert("b".into(), Value::Bool(true)); }
-    if style.italic    { map.insert("i".into(), Value::Bool(true)); }
-    if style.dim       { map.insert("d".into(), Value::Bool(true)); }
-    if style.underline { map.insert("u".into(), Value::Bool(true)); }
-    if style.inverse   { map.insert("v".into(), Value::Bool(true)); }
+    if style.bold {
+        map.insert("b".into(), Value::Bool(true));
+    }
+    if style.italic {
+        map.insert("i".into(), Value::Bool(true));
+    }
+    if style.dim {
+        map.insert("d".into(), Value::Bool(true));
+    }
+    if style.underline {
+        map.insert("u".into(), Value::Bool(true));
+    }
+    if style.inverse {
+        map.insert("v".into(), Value::Bool(true));
+    }
     Value::Object(map)
 }
 
@@ -204,17 +255,17 @@ pub fn compact_color(style: &CellStyle) -> Value {
 
 fn serialize_color(color: &Color) -> Value {
     match color {
-        Color::Default             => Value::Null,
-        Color::Indexed { index }  => Value::Number((*index).into()),
-        Color::Rgb { r, g, b }    => Value::String(format!("#{r:02x}{g:02x}{b:02x}")),
+        Color::Default => Value::Null,
+        Color::Indexed { index } => Value::Number((*index).into()),
+        Color::Rgb { r, g, b } => Value::String(format!("#{r:02x}{g:02x}{b:02x}")),
     }
 }
 
 fn serialize_color_to_span(color: &Color) -> Option<Value> {
     match color {
-        Color::Default             => None,
-        Color::Indexed { index }  => Some(Value::Number((*index).into())),
-        Color::Rgb { r, g, b }    => Some(Value::String(format!("#{r:02x}{g:02x}{b:02x}"))),
+        Color::Default => None,
+        Color::Indexed { index } => Some(Value::Number((*index).into())),
+        Color::Rgb { r, g, b } => Some(Value::String(format!("#{r:02x}{g:02x}{b:02x}"))),
     }
 }
 
@@ -287,7 +338,11 @@ pub fn build_rows<G: ScreenGrid>(grid: &G, features: RenderFeatures) -> Vec<RowE
     let clusters = segment_grid(grid);
     let total_rows = grid.rows();
     let mut rows: Vec<RowEntry> = (0..total_rows)
-        .map(|r| RowEntry { r, t: String::new(), spans: Vec::new() })
+        .map(|r| RowEntry {
+            r,
+            t: String::new(),
+            spans: Vec::new(),
+        })
         .collect();
 
     // Populate text from clusters
@@ -312,13 +367,41 @@ pub fn build_rows<G: ScreenGrid>(grid: &G, features: RenderFeatures) -> Vec<RowE
             }
 
             let span_style = SpanStyle {
-                fg: if features.color { serialize_color_to_span(&cluster.style.fg_color) } else { None },
-                bg: if features.color { serialize_color_to_span(&cluster.style.bg_color) } else { None },
-                b: if features.style && cluster.style.bold      { Some(true) } else { None },
-                i: if features.style && cluster.style.italic    { Some(true) } else { None },
-                d: if features.style && cluster.style.dim       { Some(true) } else { None },
-                u: if features.style && cluster.style.underline { Some(true) } else { None },
-                v: if features.style && cluster.style.inverse   { Some(true) } else { None },
+                fg: if features.color {
+                    serialize_color_to_span(&cluster.style.fg_color)
+                } else {
+                    None
+                },
+                bg: if features.color {
+                    serialize_color_to_span(&cluster.style.bg_color)
+                } else {
+                    None
+                },
+                b: if features.style && cluster.style.bold {
+                    Some(true)
+                } else {
+                    None
+                },
+                i: if features.style && cluster.style.italic {
+                    Some(true)
+                } else {
+                    None
+                },
+                d: if features.style && cluster.style.dim {
+                    Some(true)
+                } else {
+                    None
+                },
+                u: if features.style && cluster.style.underline {
+                    Some(true)
+                } else {
+                    None
+                },
+                v: if features.style && cluster.style.inverse {
+                    Some(true)
+                } else {
+                    None
+                },
             };
 
             if !span_style.is_empty() {
@@ -376,11 +459,21 @@ pub fn style_to_sgr(style: &CellStyle, features: RenderFeatures) -> String {
     let mut codes: Vec<String> = Vec::new();
 
     if features.style {
-        if style.bold      { codes.push("1".into()); }
-        if style.dim       { codes.push("2".into()); }
-        if style.italic    { codes.push("3".into()); }
-        if style.underline { codes.push("4".into()); }
-        if style.inverse   { codes.push("7".into()); }
+        if style.bold {
+            codes.push("1".into());
+        }
+        if style.dim {
+            codes.push("2".into());
+        }
+        if style.italic {
+            codes.push("3".into());
+        }
+        if style.underline {
+            codes.push("4".into());
+        }
+        if style.inverse {
+            codes.push("7".into());
+        }
     }
 
     if features.color {
@@ -599,18 +692,36 @@ mod tests {
 
     #[test]
     fn render_features_from_render_mode() {
-        assert_eq!(RenderFeatures::from(RenderMode::Basic),  RenderFeatures::text_only());
-        assert_eq!(RenderFeatures::from(RenderMode::Styled), RenderFeatures::text_and_style());
-        assert_eq!(RenderFeatures::from(RenderMode::Color),  RenderFeatures::full());
+        assert_eq!(
+            RenderFeatures::from(RenderMode::Basic),
+            RenderFeatures::text_only()
+        );
+        assert_eq!(
+            RenderFeatures::from(RenderMode::Styled),
+            RenderFeatures::text_and_style()
+        );
+        assert_eq!(
+            RenderFeatures::from(RenderMode::Color),
+            RenderFeatures::full()
+        );
     }
 
     #[test]
     fn render_mode_from_render_features() {
-        assert_eq!(RenderMode::from(RenderFeatures::text_only()),       RenderMode::Basic);
-        assert_eq!(RenderMode::from(RenderFeatures::text_and_style()),  RenderMode::Styled);
-        assert_eq!(RenderMode::from(RenderFeatures::full()),            RenderMode::Color);
+        assert_eq!(
+            RenderMode::from(RenderFeatures::text_only()),
+            RenderMode::Basic
+        );
+        assert_eq!(
+            RenderMode::from(RenderFeatures::text_and_style()),
+            RenderMode::Styled
+        );
+        assert_eq!(RenderMode::from(RenderFeatures::full()), RenderMode::Color);
         // color without style → Color (has color)
-        assert_eq!(RenderMode::from(RenderFeatures::text_and_color()),  RenderMode::Color);
+        assert_eq!(
+            RenderMode::from(RenderFeatures::text_and_color()),
+            RenderMode::Color
+        );
     }
 
     // ========================================================================
@@ -732,16 +843,29 @@ mod tests {
     #[test]
     fn build_rows_text_only_filters_color() {
         let mut grid = SimpleGrid::from_text(&["RedBold"], 7);
-        grid.style_range(0, 0, 7, CellStyle::new().with_bold(true).with_fg(Color::indexed(1)));
+        grid.style_range(
+            0,
+            0,
+            7,
+            CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
+        );
 
         let rows = build_rows(&grid, RenderFeatures::text_only());
-        assert!(rows[0].spans.is_empty(), "text_only should produce no spans");
+        assert!(
+            rows[0].spans.is_empty(),
+            "text_only should produce no spans"
+        );
     }
 
     #[test]
     fn build_rows_style_only_no_color_in_spans() {
         let mut grid = SimpleGrid::from_text(&["test"], 4);
-        grid.style_range(0, 0, 4, CellStyle::new().with_bold(true).with_fg(Color::indexed(1)));
+        grid.style_range(
+            0,
+            0,
+            4,
+            CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
+        );
 
         let rows = build_rows(&grid, RenderFeatures::text_and_style());
         assert!(!rows[0].spans.is_empty());
@@ -753,7 +877,12 @@ mod tests {
     #[test]
     fn build_rows_color_only_no_style_in_spans() {
         let mut grid = SimpleGrid::from_text(&["test"], 4);
-        grid.style_range(0, 0, 4, CellStyle::new().with_bold(true).with_fg(Color::indexed(1)));
+        grid.style_range(
+            0,
+            0,
+            4,
+            CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
+        );
 
         let rows = build_rows(&grid, RenderFeatures::text_and_color());
         assert!(!rows[0].spans.is_empty());
@@ -766,7 +895,10 @@ mod tests {
     fn build_rows_default_style_no_spans() {
         let grid = SimpleGrid::from_text(&["plain text"], 10);
         let rows = build_rows(&grid, RenderFeatures::full());
-        assert!(rows[0].spans.is_empty(), "default-style text should have no spans");
+        assert!(
+            rows[0].spans.is_empty(),
+            "default-style text should have no spans"
+        );
     }
 
     #[test]
@@ -988,7 +1120,10 @@ mod tests {
     #[test]
     fn sgr_fg_indexed_extended() {
         let style = CellStyle::new().with_fg(Color::indexed(100));
-        assert_eq!(style_to_sgr(&style, RenderFeatures::full()), "\x1b[38;5;100m");
+        assert_eq!(
+            style_to_sgr(&style, RenderFeatures::full()),
+            "\x1b[38;5;100m"
+        );
     }
 
     #[test]
@@ -1018,13 +1153,19 @@ mod tests {
     #[test]
     fn sgr_style_only_features_no_colors() {
         let style = CellStyle::new().with_bold(true).with_fg(Color::indexed(1));
-        assert_eq!(style_to_sgr(&style, RenderFeatures::text_and_style()), "\x1b[1m");
+        assert_eq!(
+            style_to_sgr(&style, RenderFeatures::text_and_style()),
+            "\x1b[1m"
+        );
     }
 
     #[test]
     fn sgr_color_only_features_no_attrs() {
         let style = CellStyle::new().with_bold(true).with_fg(Color::indexed(1));
-        assert_eq!(style_to_sgr(&style, RenderFeatures::text_and_color()), "\x1b[31m");
+        assert_eq!(
+            style_to_sgr(&style, RenderFeatures::text_and_color()),
+            "\x1b[31m"
+        );
     }
 
     #[test]
@@ -1155,7 +1296,9 @@ mod tests {
     fn render_style_features_filters_colors() {
         let mut grid = SimpleGrid::from_text(&["test"], 4);
         grid.style_range(
-            0, 0, 4,
+            0,
+            0,
+            4,
             CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
         );
         let clusters = segment_grid(&grid);
@@ -1172,7 +1315,9 @@ mod tests {
     fn render_text_only_strips_all_sgr() {
         let mut grid = SimpleGrid::from_text(&["color"], 5);
         grid.style_range(
-            0, 0, 5,
+            0,
+            0,
+            5,
             CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
         );
         let clusters = segment_grid(&grid);

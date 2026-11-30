@@ -292,13 +292,19 @@ mod tests {
 
     #[test]
     fn span_style_with_bold_not_empty() {
-        let s = SpanStyle { b: Some(true), ..Default::default() };
+        let s = SpanStyle {
+            b: Some(true),
+            ..Default::default()
+        };
         assert!(!s.is_empty());
     }
 
     #[test]
     fn span_style_serialize_skips_none_fields() {
-        let s = SpanStyle { b: Some(true), ..Default::default() };
+        let s = SpanStyle {
+            b: Some(true),
+            ..Default::default()
+        };
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"b\":true"));
         assert!(!json.contains("\"fg\""));
@@ -344,9 +350,16 @@ mod tests {
 
     #[test]
     fn row_entry_no_spans_omits_field() {
-        let row = RowEntry { r: 0, t: "hello".into(), spans: vec![] };
+        let row = RowEntry {
+            r: 0,
+            t: "hello".into(),
+            spans: vec![],
+        };
         let json = serde_json::to_string(&row).unwrap();
-        assert!(!json.contains("spans"), "empty spans should be omitted: {json}");
+        assert!(
+            !json.contains("spans"),
+            "empty spans should be omitted: {json}"
+        );
     }
 
     #[test]
@@ -357,7 +370,10 @@ mod tests {
             spans: vec![SpanEntry {
                 c: 6,
                 l: 5,
-                s: SpanStyle { fg: Some(serde_json::Value::String("#ff0000".into())), ..Default::default() },
+                s: SpanStyle {
+                    fg: Some(serde_json::Value::String("#ff0000".into())),
+                    ..Default::default()
+                },
             }],
         };
         let json = serde_json::to_string(&row).unwrap();
@@ -375,8 +391,22 @@ mod tests {
             r: 1,
             t: "test line".into(),
             spans: vec![
-                SpanEntry { c: 0, l: 4, s: SpanStyle { b: Some(true), ..Default::default() } },
-                SpanEntry { c: 5, l: 4, s: SpanStyle { fg: Some(serde_json::Value::Number(1.into())), ..Default::default() } },
+                SpanEntry {
+                    c: 0,
+                    l: 4,
+                    s: SpanStyle {
+                        b: Some(true),
+                        ..Default::default()
+                    },
+                },
+                SpanEntry {
+                    c: 5,
+                    l: 4,
+                    s: SpanStyle {
+                        fg: Some(serde_json::Value::Number(1.into())),
+                        ..Default::default()
+                    },
+                },
             ],
         };
         let json = serde_json::to_string(&row).unwrap();
@@ -398,8 +428,16 @@ mod tests {
     fn screen_state_with_rows_serializes() {
         let mut s = ScreenState::empty(80, 24);
         s.rows = Some(vec![
-            RowEntry { r: 0, t: "line one".into(), spans: vec![] },
-            RowEntry { r: 1, t: "line two".into(), spans: vec![] },
+            RowEntry {
+                r: 0,
+                t: "line one".into(),
+                spans: vec![],
+            },
+            RowEntry {
+                r: 1,
+                t: "line two".into(),
+                spans: vec![],
+            },
         ]);
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"rows\""));
