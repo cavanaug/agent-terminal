@@ -5,6 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to test (default: the triggering ref)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -26,11 +42,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all --benches --tests --examples --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -41,37 +59,34 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all
-
-  build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - name: Test binary
-        run: ./target/release/agent-terminal --version
+      - run: cargo test --workspace --locked
 
   roundtrip:
-    name: ANSI round-trip
+    name: Release build + ANSI round-trip
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - name: Run tests/roundtrip.sh
-        run: AGENT_TERMINAL_BIN="$PWD/target/release/agent-terminal" bash tests/roundtrip.sh
-      - name: Shell completions
+      - name: Build static release binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Smoke test
         run: |
-          for shell in bash zsh fish; do
-            ./target/release/agent-terminal completions "$shell" > /dev/null
-          done
+          BIN=target/x86_64-unknown-linux-musl/release/agent-terminal
+          "$BIN" --version
+          "$BIN" skill --list > /dev/null
+          for shell in bash zsh fish; do "$BIN" completions "$shell" > /dev/null; done
+      - name: Run tests/roundtrip.sh
+        run: AGENT_TERMINAL_BIN="$PWD/target/x86_64-unknown-linux-musl/release/agent-terminal" bash tests/roundtrip.sh
+      - name: Release scripts
+        run: |
+          shellcheck scripts/release.sh
+          scripts/release.sh check-tag "v$(scripts/release.sh version)"

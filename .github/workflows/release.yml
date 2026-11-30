@@ -1,199 +1,246 @@
 name: Release
 
+# Cut a release: bump `version` in Cargo.toml, add a `## X.Y.Z` section to
+# CHANGELOG.md, commit, then push a tag `vX.Y.Z`. A tag with a suffix
+# (`v1.2.0-rc.1`) becomes a GitHub pre-release and skips Homebrew.
+#
+# workflow_dispatch rebuilds an existing tag; with `publish: false` it only
+# builds and uploads the artifacts to the run (a dry run).
+
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (e.g. v0.3.0)"
+        required: true
+      publish:
+        description: "Create the GitHub Release and update Homebrew"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Check tag, Cargo.toml and CHANGELOG.md agree
+        id: meta
+        run: |
+          scripts/release.sh check-tag "$TAG"
+          version="$(scripts/release.sh version)"
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          scripts/release.sh notes "$version" > release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  ci:
+    name: CI
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.tag }}
+
+  completions:
+    name: Shell completions
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: |
+          mkdir -p completions
+          BIN=target/release/agent-terminal
+          "$BIN" completions bash > completions/agent-terminal
+          "$BIN" completions zsh > completions/_agent-terminal
+          "$BIN" completions fish > completions/agent-terminal.fish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: completions
+          path: completions/
+
   build:
     name: Build (${{ matrix.target }})
+    needs: [prepare, completions]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (zigbuild for better glibc compatibility)
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            archive: tar.gz
-            use_zigbuild: true
-          # Linux ARM64 (zigbuild for better glibc compatibility)
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            use_zigbuild: true
-          # macOS x86_64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          # macOS ARM64 (Apple Silicon)
+            native: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            native: true
           - target: aarch64-apple-darwin
             os: macos-latest
-            archive: tar.gz
-
+            native: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            native: false
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-
-      # Install cargo-zigbuild for Linux targets (better glibc compatibility)
-      - name: Install cargo-zigbuild
-        if: matrix.use_zigbuild
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test
+        if: matrix.native
         run: |
-          pip3 install ziglang
-          cargo install cargo-zigbuild
-
-      - name: Build with zigbuild (Linux)
-        if: matrix.use_zigbuild
-        run: cargo zigbuild --release --target ${{ matrix.target }}
-
-      - name: Build with cargo (macOS)
-        if: ${{ !matrix.use_zigbuild }}
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package for GitHub Release
+          BIN=target/${{ matrix.target }}/release/agent-terminal
+          "$BIN" --version | grep -F "${{ needs.prepare.outputs.version }}"
+          "$BIN" skill --list > /dev/null
+      - name: Check the binary is static
+        if: endsWith(matrix.target, '-musl')
         run: |
-          cd target/${{ matrix.target }}/release
-          tar -czvf ../../../agent-terminal-${{ matrix.target }}.${{ matrix.archive }} agent-terminal
-          cd ../../..
-
-      # Generate shell completions from native builds only (completions are arch-independent)
-      - name: Generate shell completions
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          mkdir -p completions
-          BINARY=target/${{ matrix.target }}/release/agent-terminal
-          $BINARY completions bash > completions/agent-terminal
-          $BINARY completions zsh > completions/_agent-terminal
-          $BINARY completions fish > completions/agent-terminal.fish
-
-      - name: Upload completions artifact
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@v4
+          file target/${{ matrix.target }}/release/agent-terminal | tee /dev/stderr | grep -Eq 'static(-pie)? linked'
+      - uses: actions/download-artifact@v4
         with:
-          name: agent-terminal-completions
-          path: completions/
-
-      - name: Upload release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: agent-terminal-${{ matrix.target }}
-          path: agent-terminal-${{ matrix.target }}.${{ matrix.archive }}
-
-  verify-binaries:
-    name: Verify Binaries
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Verify release tarballs and completions exist and are valid
+          name: completions
+          path: completions
+      - name: Package
         run: |
-          echo "=== Artifact structure ==="
-          find artifacts -type f | head -20
+          scripts/release.sh package ${{ matrix.target }} \
+            target/${{ matrix.target }}/release/agent-terminal completions dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
-          EXPECTED_TARBALLS=(
-            "agent-terminal-x86_64-unknown-linux-gnu/agent-terminal-x86_64-unknown-linux-gnu.tar.gz"
-            "agent-terminal-aarch64-unknown-linux-gnu/agent-terminal-aarch64-unknown-linux-gnu.tar.gz"
-            "agent-terminal-x86_64-apple-darwin/agent-terminal-x86_64-apple-darwin.tar.gz"
-            "agent-terminal-aarch64-apple-darwin/agent-terminal-aarch64-apple-darwin.tar.gz"
-          )
-
-          EXPECTED_COMPLETIONS=(
-            "agent-terminal-completions/agent-terminal"
-            "agent-terminal-completions/_agent-terminal"
-            "agent-terminal-completions/agent-terminal.fish"
-          )
-
-          MIN_TARBALL_SIZE=100000
-          MIN_COMPLETION_SIZE=10
-          ERRORS=0
-
-          echo ""
-          echo "=== Checking release tarballs ==="
-          for tarball in "${EXPECTED_TARBALLS[@]}"; do
-            path="artifacts/$tarball"
-            if [ ! -f "$path" ]; then
-              echo "ERROR: Missing $path"
-              ERRORS=$((ERRORS + 1))
-            else
-              SIZE=$(stat -c%s "$path" 2>/dev/null || stat -f%z "$path")
-              if [ "$SIZE" -lt "$MIN_TARBALL_SIZE" ]; then
-                echo "ERROR: $path is too small ($SIZE bytes, expected >= $MIN_TARBALL_SIZE)"
-                ERRORS=$((ERRORS + 1))
-              else
-                echo "OK: $path ($SIZE bytes)"
-              fi
-            fi
-          done
-
-          echo ""
-          echo "=== Checking shell completions ==="
-          for completion in "${EXPECTED_COMPLETIONS[@]}"; do
-            path="artifacts/$completion"
-            if [ ! -f "$path" ]; then
-              echo "ERROR: Missing $path"
-              ERRORS=$((ERRORS + 1))
-            else
-              SIZE=$(stat -c%s "$path" 2>/dev/null || stat -f%z "$path")
-              if [ "$SIZE" -lt "$MIN_COMPLETION_SIZE" ]; then
-                echo "ERROR: $path is too small ($SIZE bytes, expected >= $MIN_COMPLETION_SIZE)"
-                ERRORS=$((ERRORS + 1))
-              else
-                echo "OK: $path ($SIZE bytes)"
-              fi
-            fi
-          done
-
-          echo ""
-          if [ "$ERRORS" -gt 0 ]; then
-            echo "FAILED: $ERRORS artifact issues found"
-            exit 1
-          fi
-          echo "SUCCESS: All 4 release tarballs and shell completions are present and valid"
-
-  release:
-    name: Create Release
-    needs: verify-binaries
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, ci, build]
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@v4
         with:
-          pattern: agent-terminal-*
-          path: artifacts
-
-      - name: Package completions
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          name: completions
+          path: completions
+      - name: Completions tarball and checksums
         run: |
-          cd artifacts/agent-terminal-completions
-          tar -czvf ../agent-terminal-completions.tar.gz agent-terminal _agent-terminal agent-terminal.fish
-          cd ../..
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
+          tar -czf dist/agent-terminal-completions.tar.gz -C completions .
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+          test "$(wc -l < dist/SHA256SUMS)" -eq 5
+      - uses: actions/attest-build-provenance@v2
         with:
-          files: artifacts/**/*
-          generate_release_notes: true
+          subject-path: dist/*.tar.gz
+      - name: Create or update the release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          flags=()
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md "${flags[@]}"
+          else
+            gh release create "$TAG" dist/* --verify-tag \
+              --title "agent-terminal ${{ needs.prepare.outputs.version }}" \
+              --notes-file release-notes.md "${flags[@]}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums
+          path: dist/SHA256SUMS
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    env:
+      TAP_REPO: cavanaug/homebrew-tap
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Skip without a tap token
+        if: env.HOMEBREW_TAP_TOKEN == ''
+        run: echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew update"
+      - uses: actions/checkout@v4
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+      - uses: actions/checkout@v4
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        with:
+          repository: ${{ env.TAP_REPO }}
+          token: ${{ env.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - uses: actions/download-artifact@v4
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        with:
+          name: sha256sums
+      - name: Write Formula/agent-terminal.rb and push
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p tap/Formula
+          src/scripts/release.sh formula "$VERSION" SHA256SUMS > tap/Formula/agent-terminal.rb
+          cd tap
+          git add Formula/agent-terminal.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "agent-terminal $VERSION"
+          git push

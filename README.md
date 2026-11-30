@@ -32,13 +32,29 @@ wait for the screen to change, and read the screen back as text, ANSI or JSON.
 
 ## Install
 
-**Release tarball** (Linux and macOS, x64 and arm64): download
-`agent-terminal-<target>.tar.gz` from the latest GitHub Release, then
+**Homebrew** (macOS and Linux):
 
 ```bash
-tar -xzf agent-terminal-<target>.tar.gz
-install -m 0755 agent-terminal ~/.local/bin/agent-terminal
+brew install cavanaug/tap/agent-terminal
 ```
+
+**Release tarball** (Linux x86_64/arm64 as static musl binaries; macOS
+x86_64/arm64): download `agent-terminal-<target>.tar.gz` from the
+[latest release](https://github.com/cavanaug/agent-terminal/releases/latest),
+then
+
+```bash
+target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+curl -fsSLO "https://github.com/cavanaug/agent-terminal/releases/latest/download/agent-terminal-$target.tar.gz"
+curl -fsSLO "https://github.com/cavanaug/agent-terminal/releases/latest/download/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS          # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+tar -xzf "agent-terminal-$target.tar.gz"
+install -m 0755 "agent-terminal-$target/agent-terminal" ~/.local/bin/agent-terminal
+```
+
+The tarball also contains shell completions, `LICENSE`, `README.md` and
+`CHANGELOG.md`. Each release asset has a build-provenance attestation:
+`gh attestation verify agent-terminal-$target.tar.gz -R cavanaug/agent-terminal`.
 
 **From source** (stable Rust):
 
