@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::protocol::{Command, Request, Response, ResponseData, PROTOCOL_VERSION};
+use agent_terminal_core::snapshot::{TerminalSize, MAX_TERM_DIM};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -570,9 +571,6 @@ struct SpawnRequest {
     rows: Option<u16>,
 }
 
-/// Largest accepted terminal dimension.
-const MAX_TERM_DIM: u16 = 500;
-
 /// Handle spawn command.
 async fn handle_spawn(
     request_id: &str,
@@ -679,17 +677,16 @@ fn build_spawn_term_size(cols: Option<u16>, rows: Option<u16>) -> Result<TermSiz
     Ok(size)
 }
 
-/// Each dimension must be 1..=500.
+/// Each dimension must be 1..=500 (core `TerminalSize::checked`).
 pub fn validate_term_size(size: TermSize) -> Result<(), ApiError> {
-    for (value, what) in [(size.cols, "columns"), (size.rows, "rows")] {
-        if value == 0 || value > MAX_TERM_DIM {
-            return Err(ApiError::invalid_input_with_suggestion(
-                format!("Invalid terminal {what}: {value}"),
-                format!("Terminal {what} must be between 1 and {MAX_TERM_DIM}"),
-            ));
-        }
-    }
-    Ok(())
+    TerminalSize::checked(size.cols, size.rows)
+        .map(|_| ())
+        .map_err(|e| {
+            ApiError::invalid_input_with_suggestion(
+                format!("Invalid terminal size {}x{}: {e}", size.cols, size.rows),
+                format!("Use a size between 1x1 and {MAX_TERM_DIM}x{MAX_TERM_DIM}"),
+            )
+        })
 }
 
 /// Handle snapshot command.

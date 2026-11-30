@@ -54,6 +54,30 @@ pub struct TerminalSize {
     pub rows: u16,
 }
 
+/// Largest accepted terminal dimension (columns or rows).
+pub const MAX_TERM_DIM: u16 = 500;
+
+/// Check one terminal dimension (`what` is `columns` or `rows`): 1..=500.
+pub fn validate_term_dim(value: u16, what: &str) -> Result<u16, String> {
+    if value == 0 || value > MAX_TERM_DIM {
+        Err(format!(
+            "{what} must be between 1 and {MAX_TERM_DIM}, got {value}"
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+impl TerminalSize {
+    /// A size whose dimensions are both within 1..=[`MAX_TERM_DIM`].
+    pub fn checked(cols: u16, rows: u16) -> Result<Self, String> {
+        Ok(Self {
+            cols: validate_term_dim(cols, "columns")?,
+            rows: validate_term_dim(rows, "rows")?,
+        })
+    }
+}
+
 /// Cursor position and visibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorState {
@@ -491,6 +515,18 @@ mod tests {
         let json = serde_json::to_string(&row).unwrap();
         let row2: RowEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(row, row2);
+    }
+
+    #[test]
+    fn terminal_size_bounds() {
+        assert_eq!(
+            TerminalSize::checked(1, 500),
+            Ok(TerminalSize { cols: 1, rows: 500 })
+        );
+        assert!(TerminalSize::checked(0, 10)
+            .unwrap_err()
+            .contains("columns"));
+        assert!(TerminalSize::checked(10, 501).unwrap_err().contains("rows"));
     }
 
     #[test]

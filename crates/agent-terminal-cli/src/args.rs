@@ -2,10 +2,8 @@
 
 use agent_terminal_core::format::{RenderFeature, RenderFeatures, RowRange};
 use agent_terminal_core::protocol::{ScrollDirection, SnapshotFormat};
+use agent_terminal_core::snapshot::validate_term_dim;
 use clap::{Parser, Subcommand, ValueEnum};
-
-/// Largest accepted terminal dimension (`--size`, `resize`).
-pub const MAX_TERM_DIM: u16 = 500;
 
 /// Drive terminal (TUI) programs in managed PTY sessions — built for AI agents.
 ///
@@ -210,12 +208,7 @@ fn parse_dim(s: &str, what: &str) -> Result<u16, String> {
         .trim()
         .parse()
         .map_err(|_| format!("invalid {what}: '{s}'"))?;
-    if n == 0 || n > MAX_TERM_DIM {
-        return Err(format!(
-            "{what} must be between 1 and {MAX_TERM_DIM}, got {n}"
-        ));
-    }
-    Ok(n)
+    validate_term_dim(n, what)
 }
 
 /// Terminal type variants controlling the TERM and COLORTERM env vars.
