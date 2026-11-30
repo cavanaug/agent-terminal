@@ -34,6 +34,7 @@ use agent_terminal_core::format::{build_rows, segment_grid, RenderFeatures};
 use agent_terminal_core::protocol::{SessionInfo, SessionStatusKind};
 use agent_terminal_core::snapshot::{screen_hash_u64, CursorState, RowEntry, ScreenSnapshot};
 
+use crate::daemon::charset::CharsetTranslator;
 use crate::daemon::modes::TerminalModes;
 use crate::daemon::pty::{self, ExitInfo, SpawnedPty, TermSize};
 use crate::daemon::query::TerminalScanner;
@@ -227,6 +228,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Screen {
     emulator: TerminalEmulator,
     scanner: TerminalScanner,
+    charset: CharsetTranslator,
     size: TermSize,
     /// When the terminal state last changed; set under this lock together
     /// with the change itself, so a reader never sees new content with an
@@ -258,15 +260,18 @@ impl Shared {
     fn ingest(&self, bytes: &[u8], writer: &std_mpsc::Sender<WriteJob>) {
         let mut replies = Vec::new();
         {
-            let mut screen = lock(&self.screen);
+            let mut guard = lock(&self.screen);
+            let screen = &mut *guard;
             let found = screen.scanner.scan(bytes);
             let mut pos = 0;
             for q in found {
-                screen.emulator.feed(&bytes[pos..q.end]);
+                let chunk = screen.charset.translate(&bytes[pos..q.end]);
+                screen.emulator.feed(&chunk);
                 pos = q.end;
                 replies.push(q.query.reply(screen.emulator.cursor_position()));
             }
-            screen.emulator.feed(&bytes[pos..]);
+            let chunk = screen.charset.translate(&bytes[pos..]);
+            screen.emulator.feed(&chunk);
             screen.changed_at = Instant::now();
         }
         self.bump();
@@ -388,6 +393,7 @@ impl Session {
             screen: Mutex::new(Screen {
                 emulator: TerminalEmulator::new(opts.size),
                 scanner: TerminalScanner::new(),
+                charset: CharsetTranslator::new(),
                 size: opts.size,
                 changed_at: Instant::now(),
             }),

@@ -369,6 +369,18 @@ fn exited_session_final_screen_and_ls() {
 }
 
 #[test]
+fn dec_line_drawing_is_shown_as_box_characters() {
+    let sb = Sandbox::new();
+    sb.spawn(
+        "box",
+        "printf '\\033(0lqk\\nx x\\nmqj\\033(B done\\n'; sleep 60",
+    );
+    sb.wait_text("box", "done");
+    let text = sb.ok(&["snapshot", "-s", "box", "--no-header", "--rows", "0:3"]);
+    assert_eq!(text, "┌─┐\n│ │\n└─┘ done\n");
+}
+
+#[test]
 fn snapshot_text_is_clean_and_filters_rows() {
     let sb = Sandbox::new();
     sb.ok(&[
