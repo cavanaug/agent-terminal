@@ -82,20 +82,23 @@ Be careful with late `:set rtp^=...` commands after user config has already load
 
 ## Drive Neovim Commands Correctly
 
-When using `agent-terminal`:
-
-- use `press` for `:`, `Escape`, `Enter`, motions, arrows, and mode changes
-- use `type` for literal Ex command text
-
-Example:
+Use `send` with vim notation — it is the same notation Neovim mappings use.
+Always single-quote it (unquoted `<` and `>` are shell redirections).
 
 ```bash
-agent-terminal press -s nvim :
-agent-terminal type -s nvim "checkhealth my-plugin"
-agent-terminal press -s nvim Enter
+agent-terminal send -s nvim ':checkhealth my-plugin<CR>' --until-change --settle 300
+agent-terminal send -s nvim '24G'                         # motions are plain text
+agent-terminal send -s nvim 'ifoo<Esc>' --settle 100      # insert, then back to Normal
+agent-terminal send -s nvim '<C-w>v'                      # window commands
+agent-terminal press -s nvim Escape                       # a single key
 ```
 
-Do not try to send `":checkhealth my-plugin Enter"` as a single `press` command.
+- Use `type` only for literal text that might contain `<`: `type '<div>'` in
+  insert mode. Multi-line `type` text is sent as a bracketed paste when
+  Neovim enabled it, so it is inserted verbatim (no auto-indent).
+- Keys such as `<C-S-x>`, `<S-CR>` or `<C-Tab>` fail with `UNSUPPORTED_KEY`
+  unless Neovim enabled the kitty keyboard protocol or modifyOtherKeys; the
+  error is the truth — a real terminal could not send them either.
 
 ## Prefer Row Inspection Over Statusline Reading
 
@@ -104,10 +107,11 @@ Themes and statusline plugins can make mode/state inference unreliable.
 When verifying behavior, inspect the specific rows around the area of interest.
 
 ```bash
-agent-terminal snapshot -s nvim --format json | jq -r '.rows[20:35][] | "\(.r):\(.t)"'
+agent-terminal snapshot -s nvim --format text --rows 20:35 -n
 ```
 
-This is often more trustworthy than reading the bottom status line.
+`--rows A:B` is half-open (rows 20–34) and `-n` numbers them. This is often
+more trustworthy than reading the bottom status line.
 
 ## Headless Vs Real TUI
 
@@ -159,24 +163,34 @@ This helps distinguish:
 ## Example: Verify A Local Plugin In A Clean TUI
 
 ```bash
-agent-terminal spawn --name nvim \
+agent-terminal spawn --name nvim --size 180x50 -- \
   nvim -n --clean \
   --cmd "set rtp^=/path/to/local/plugin,/path/to/dependency" \
   "+set number" \
   "+edit /path/to/file" \
   "+lua require('my-plugin').setup({ ... })"
 
-agent-terminal resize -s nvim 180 50
-agent-terminal snapshot -s nvim --format json | jq -r '.rows[20:35][] | "\(.r):\(.t)"'
+agent-terminal wait -s nvim --stable 300
+agent-terminal snapshot -s nvim --format text --rows 20:35 -n
 ```
 
 ## Example: Verify Cursor-Inside Fallback
 
 ```bash
-agent-terminal press -s nvim "2 4 G"
-agent-terminal snapshot -s nvim --format json | jq -r '.rows[20:35][] | "\(.r):\(.t)"'
-agent-terminal press -s nvim i
-agent-terminal snapshot -s nvim --format json | jq -r '.rows[20:35][] | "\(.r):\(.t)"'
+agent-terminal send -s nvim '24G' --until-change --settle 100
+agent-terminal snapshot -s nvim --format text --rows 20:35 -n
+agent-terminal send -s nvim 'i' --until-change --settle 100
+agent-terminal snapshot -s nvim --format text --rows 20:35 -n
+agent-terminal diff -s nvim            # exactly what entering Insert mode changed
+agent-terminal press -s nvim Escape
+```
+
+## Clean Up
+
+```bash
+agent-terminal send -s nvim ':qa!<CR>'
+agent-terminal wait -s nvim --exit -t 5000
+agent-terminal close nvim
 ```
 
 ## Use The Generic Skill Too
@@ -185,7 +199,9 @@ This skill assumes you already know the generic `agent-terminal` mechanics.
 Use `agent-terminal` for:
 
 - session management
-- `type` vs `press`
-- snapshot formats
-- `content_hash` synchronization
-- generic TUI patterns
+- `send` vs `type` vs `press` and key notation
+- observe flags (`--until`, `--until-change`, `--settle`) and `wait`
+- snapshot formats and `diff`
+- exit codes and troubleshooting
+
+Run `agent-terminal skill` to print it.

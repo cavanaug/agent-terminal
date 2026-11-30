@@ -1,140 +1,70 @@
-#!/bin/bash
-# Template: Interact with dialog/whiptail prompts
-# Demonstrates handling various dialog types with element detection
+#!/usr/bin/env bash
+# Template: drive dialog(1) boxes — yes/no, menu, checklist, input, message.
+# Shows elements, observe flags, and exit codes for control flow.
 #
 # Usage: ./dialog-interaction.sh
-# Requires: dialog or whiptail installed
-
+# Requires: dialog, jq
 set -euo pipefail
 
-SESSION_NAME="dialog-demo"
+command -v dialog >/dev/null || { echo "dialog is not installed" >&2; exit 1; }
 
-# Check for dialog
-if ! command -v dialog &> /dev/null; then
-  echo "Error: 'dialog' is not installed"
-  echo "Install with: brew install dialog (macOS) or apt install dialog (Linux)"
-  exit 1
-fi
+S="dialog-$$"
+trap 'agent-terminal close "$S" >/dev/null 2>&1 || true' EXIT
 
-# Cleanup on exit
-cleanup() {
-    agent-terminal kill -s "$SESSION_NAME" 2>/dev/null || true
+# Start a fresh dialog in session $S (an exited session keeps its name until closed).
+open_dialog() {
+  agent-terminal close "$S" >/dev/null 2>&1 || true
+  agent-terminal spawn --name "$S" -- dialog "$@" >/dev/null
 }
-trap cleanup EXIT
 
-echo "=== Dialog Interaction Demo ==="
+echo "1. Yes/No"
+open_dialog --yesno "Do you want to continue?" 10 40
+agent-terminal wait -s "$S" 'continue' -t 5000
+agent-terminal snapshot -s "$S" --format text --elements | grep '^# @e' || true
+agent-terminal press -s "$S" Enter                       # default button: Yes
+agent-terminal wait -s "$S" --exit -t 5000
 
-# --- Yes/No Dialog ---
-echo ""
-echo "1. Yes/No Dialog"
+echo "2. Menu"
+open_dialog --menu "Choose an option:" 15 50 4 \
+  1 "Option One" 2 "Option Two" 3 "Option Three" 4 "Exit"
+agent-terminal wait -s "$S" 'Choose' -t 5000
+agent-terminal press -s "$S" Down --repeat 2 --until-change --settle 100
+agent-terminal press -s "$S" Enter
+agent-terminal wait -s "$S" --exit -t 5000
 
-agent-terminal spawn --name "$SESSION_NAME" dialog --yesno "Do you want to continue?" 10 40 >/dev/null
+echo "3. Checklist"
+open_dialog --checklist "Select items:" 15 50 4 \
+  1 "Item A" off 2 "Item B" off 3 "Item C" off 4 "Item D" off
+agent-terminal wait -s "$S" 'Select' -t 5000
+toggles() {
+  agent-terminal snapshot -s "$S" --format json --elements \
+    | jq -r '.elements[] | select(.kind == "toggle") | "  \(.text) row \(.row) checked=\(.checked)"'
+}
+toggles
+agent-terminal press -s "$S" Space --until-change        # Item A
+agent-terminal press -s "$S" Down --repeat 2
+agent-terminal press -s "$S" Space --until-change --settle 100   # Item C
+toggles
+agent-terminal press -s "$S" Enter
+agent-terminal wait -s "$S" --exit -t 5000
 
-# Wait for dialog to render
-agent-terminal wait -s "$SESSION_NAME" "continue" -t 5000 >/dev/null
+echo "4. Input"
+open_dialog --inputbox "Enter your name:" 10 40
+agent-terminal wait -s "$S" 'name' -t 5000
+agent-terminal type -s "$S" 'Agent Smith' --until 'Agent Smith'
+agent-terminal press -s "$S" Enter
+agent-terminal wait -s "$S" --exit -t 5000
 
-# Show detected elements
-echo "Detected elements:"
-agent-terminal snapshot -s "$SESSION_NAME" --format json | jq -r '.elements[] | "  \(.kind) \(.text) at (\(.row),\(.col))"'
+echo "5. Message box: click OK if the program has mouse support, else press Enter"
+open_dialog --msgbox "Demo complete!" 10 40
+agent-terminal wait -s "$S" 'complete' -t 5000
+rc=0
+agent-terminal click -s "$S" --text 'OK' || rc=$?
+case "$rc" in
+  0) ;;
+  7) agent-terminal press -s "$S" Enter ;;               # MOUSE_NOT_ENABLED
+  *) exit "$rc" ;;
+esac
+agent-terminal wait -s "$S" --exit -t 5000
 
-# Select Yes using keyboard (Enter selects the default button)
-agent-terminal press -s "$SESSION_NAME" Enter >/dev/null
-
-sleep 0.5
-echo "Selected: Yes (via Enter)"
-
-# --- Menu Dialog ---
-echo ""
-echo "2. Menu Dialog"
-
-agent-terminal spawn --name "$SESSION_NAME" dialog --menu "Choose an option:" 15 50 4 \
-  1 "Option One" \
-  2 "Option Two" \
-  3 "Option Three" \
-  4 "Exit" >/dev/null
-
-agent-terminal wait -s "$SESSION_NAME" "Choose" -t 5000 >/dev/null
-
-# Navigate with arrow keys
-agent-terminal press -s "$SESSION_NAME" ArrowDown >/dev/null  # Move to option 2
-agent-terminal press -s "$SESSION_NAME" ArrowDown >/dev/null  # Move to option 3
-agent-terminal press -s "$SESSION_NAME" Enter >/dev/null      # Select
-
-sleep 0.5
-echo "Selected: Option Three (via arrow keys + Enter)"
-
-# --- Checklist Dialog with Element Detection ---
-echo ""
-echo "3. Checklist Dialog (with element detection)"
-
-agent-terminal spawn --name "$SESSION_NAME" dialog --checklist "Select items:" 15 50 4 \
-  1 "Item A" off \
-  2 "Item B" off \
-  3 "Item C" off \
-  4 "Item D" off >/dev/null
-
-agent-terminal wait -s "$SESSION_NAME" "Select" -t 5000 >/dev/null
-
-# Show initial toggle states
-echo "Initial toggle states:"
-agent-terminal snapshot -s "$SESSION_NAME" --format json | jq -r '.elements[] | select(.kind == "toggle") | "  \(.text) at (\(.row),\(.col)) checked=\(.checked)"'
-
-# Toggle items with Space
-agent-terminal press -s "$SESSION_NAME" Space >/dev/null      # Toggle Item A
-agent-terminal press -s "$SESSION_NAME" ArrowDown >/dev/null
-agent-terminal press -s "$SESSION_NAME" ArrowDown >/dev/null
-agent-terminal press -s "$SESSION_NAME" Space >/dev/null      # Toggle Item C
-
-# Show updated toggle states
-echo "After toggling:"
-agent-terminal snapshot -s "$SESSION_NAME" --format json | jq -r '.elements[] | select(.kind == "toggle") | "  \(.text) at (\(.row),\(.col)) checked=\(.checked)"'
-
-agent-terminal press -s "$SESSION_NAME" Enter >/dev/null      # Confirm
-
-sleep 0.5
-echo "Selected: Item A, Item C"
-
-# --- Input Dialog ---
-echo ""
-echo "4. Input Dialog"
-
-agent-terminal spawn --name "$SESSION_NAME" dialog --inputbox "Enter your name:" 10 40 >/dev/null
-
-agent-terminal wait -s "$SESSION_NAME" "name" -t 5000 >/dev/null
-
-# Show detected input element
-echo "Detected input element:"
-agent-terminal snapshot -s "$SESSION_NAME" --format json | jq -r '.elements[] | select(.kind == "input") | "  \(.kind) at (\(.row),\(.col)) width=\(.width)"'
-
-# Type input
-agent-terminal type -s "$SESSION_NAME" "Agent Smith"
-agent-terminal press -s "$SESSION_NAME" Enter >/dev/null
-
-sleep 0.5
-echo "Entered: Agent Smith"
-
-# --- Message Box (final) ---
-echo ""
-echo "5. Message Box"
-
-agent-terminal spawn --name "$SESSION_NAME" dialog --msgbox "Demo complete!" 10 40 >/dev/null
-
-agent-terminal wait -s "$SESSION_NAME" "complete" -t 5000 >/dev/null
-
-# Show button element
-echo "Detected button:"
-agent-terminal snapshot -s "$SESSION_NAME" --format json | jq -r '.elements[] | select(.kind == "button" or .kind == "input") | "  \(.kind) \(.text) at (\(.row),\(.col))"'
-
-# Dismiss with Enter
-agent-terminal press -s "$SESSION_NAME" Enter >/dev/null
-
-sleep 0.5
-
-echo ""
-echo "=== Demo Complete ==="
-echo ""
-echo "Key takeaways:"
-echo "  - Use snapshot | jq '.elements' to see detected UI elements"
-echo "  - Toggles have 'checked' field for state tracking"
-echo "  - Use keyboard (Tab, Space, Enter, arrows) for reliable navigation"
-echo "  - content_hash can detect screen changes between snapshots"
+echo "Done."

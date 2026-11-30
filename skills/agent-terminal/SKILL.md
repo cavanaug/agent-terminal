@@ -4,367 +4,260 @@ description: Automates terminal TUI applications through managed PTY sessions. U
 allowed-tools: Bash(agent-terminal:*)
 ---
 
-# Terminal Automation With agent-terminal
+# Terminal automation with agent-terminal
 
-## Critical: Flags Before Positional Arguments
+agent-terminal runs programs in PTYs owned by a background daemon (auto-started)
+and lets you send input, wait for the screen, and read it back. If something
+here disagrees with `agent-terminal <command> --help`, trust the help.
 
-All flags must come before positional arguments.
-
-```bash
-# Correct
-agent-terminal spawn --name editor vim file.txt
-agent-terminal press -s editor Enter
-agent-terminal snapshot -s editor --format json
-
-# Wrong
-agent-terminal spawn vim file.txt --name editor
-agent-terminal press Enter -s editor
-```
-
-This is the most common failure mode.
-
-## Critical: `type` For Text, `press` For Keys
-
-Use `agent-terminal type` for literal text.
-Use `agent-terminal press` for keys, modifiers, and key sequences.
+## Core loop
 
 ```bash
-# Literal text
-agent-terminal type -s editor ":wq"
-
-# Special keys
-agent-terminal press -s editor Enter
-agent-terminal press -s editor Escape
-agent-terminal press -s editor "Control+X m"
+agent-terminal spawn --name app -- htop          # 1. start (command after --)
+agent-terminal wait -s app 'Load average'        # 2. wait until ready
+agent-terminal press -s app F6 --until-change --settle 100   # 3. act + observe
+agent-terminal snapshot -s app --format text     # 4. read the screen
+agent-terminal close app                         # 5. clean up
 ```
 
-Do not try to send arbitrary text with `press`.
+- `spawn` prints the session name. Without `--name`: `default`, then `s1`, `s2`, …
+- `--` before the program is required for `spawn` (and only there). Options
+  of agent-terminal itself can go before or after positionals elsewhere:
+  `press Enter -s app` and `press -s app Enter` are the same.
+- Without `-s`, commands target the session named `default`, else the only
+  session; with several sessions and no `default` you get `AMBIGUOUS_SESSION`.
+  Name your sessions and pass `-s` when running more than one.
+
+## Quoting rule
+
+**Always single-quote vim notation.** Unquoted `<` and `>` are shell
+redirections: `send <CR>` tries to read a file named `CR`.
 
 ```bash
-# Wrong
-agent-terminal press -s editor ":wq Enter"
-
-# Right
-agent-terminal type -s editor ":wq"
-agent-terminal press -s editor Enter
+agent-terminal send -s app ':wq<CR>'       # right
+agent-terminal send -s app :wq<CR>         # WRONG: shell redirection
 ```
 
-## Version Drift Check
+Single quotes also stop the shell from expanding `$`, `!`, and `*`.
 
-If behavior differs from this skill, trust the installed CLI help over the skill text.
+## send vs type vs press
+
+| You want to… | Use | Example |
+|---|---|---|
+| Type text and keys together | `send` (vim notation) | `send 'ihello<Esc>:wq<CR>'` |
+| Run a shell command | `send` | `send 'ls -la<CR>'` |
+| Paste arbitrary text exactly (code, `<`, `\`) | `type` | `type 'if a < b { x = "C:\new" }'` |
+| Paste multi-line text | `type` (bracketed paste if enabled) | `type "$(cat snippet.py)"` |
+| Press one or more keys | `press` | `press Enter`, `press C-c`, `press Tab Tab Enter` |
+| Repeat a key | `press --repeat` | `press Down --repeat 5` |
+
+- `send`: text outside `<…>` is literal; `<…>` is a key. A newline in the
+  text is sent as Enter. Several arguments are concatenated with no
+  separator: `send 'ls -la' '<CR>'` = `send 'ls -la<CR>'`.
+- `type`: nothing is interpreted — no `<…>`, no backslash escapes. Several
+  arguments are joined with one space. `--paste auto|always|never` controls
+  bracketed paste (default `auto`: only when the program enabled it and the
+  text has a newline or control character).
+- `press`: each argument (split on spaces) is one key; multi-character text
+  like `:wq` is an error. Accepts `<C-x>`, `C-x`, `Ctrl+x`, `Control+X`,
+  `Ctrl-x`, `ArrowUp`, `Up`, `PgDn`, `F5`, `Space`, `Plus`, `q`, `:`.
+- `--delay MS` on `send`/`press` paces the input (slow TUIs).
+
+Common keys: `<CR>` `<Esc>` `<Tab>` `<S-Tab>` `<BS>` `<Del>` `<Space>`
+`<Up>` `<Down>` `<Left>` `<Right>` `<Home>` `<End>` `<PageUp>` `<PageDown>`
+`<F1>`…`<F12>`, modifiers `C-` (Ctrl) `M-`/`A-` (Alt) `S-` (Shift) `D-`
+(Super). `<lt>` is a literal `<`. Full reference:
+`agent-terminal skill agent-terminal/references/key-notation`.
+
+## Observe flags: act and wait in one call
+
+`send`, `type`, `press`, `click`, `scroll`, `resize` accept:
+
+| Flag | Waits until |
+|---|---|
+| `--until TEXT` | TEXT is on screen |
+| `--until-regex RE` | RE matches the screen |
+| `--until-change` | the screen differs from right before the input |
+| `--settle MS` | no change for MS (after the condition, if any) |
+| `-t, --timeout MS` | total budget (default 30000) |
+| `--snapshot` | then print the screen |
 
 ```bash
-agent-terminal --help
-agent-terminal snapshot --help
-agent-terminal press --help
-agent-terminal wait --help
+agent-terminal send -s sh 'cargo build<CR>' --until-regex 'Finished|error' -t 300000
+agent-terminal press -s app Enter --until-change --settle 100 --snapshot
+agent-terminal send -s ai 'summarize the repo<CR>' --until-change --settle 3000 -t 120000
 ```
 
-The tool may evolve faster than the skill text.
+`--until`/`--until-regex` (like `wait`) match the untrimmed screen — rows
+joined by `\n`, trailing spaces kept — so `--until '$ '` can match a prompt.
 
-## Quick Start
+Choose the condition carefully: `--until` matches anywhere on the screen,
+including the command you just typed (`send 'echo done<CR>' --until done`
+returns immediately). Wait for output only the program prints, or use
+`--until-change --settle`.
+
+Timeout exits 4 (`TIMEOUT`), but the input **was** sent — don't resend
+blindly; take a snapshot first.
+
+## wait recipes
 
 ```bash
-agent-terminal spawn --name editor vim file.txt
-agent-terminal wait -s editor "file.txt"
-agent-terminal snapshot -s editor --format json
-agent-terminal press -s editor i
-agent-terminal type -s editor "Hello, world!"
-agent-terminal press -s editor Escape
-agent-terminal kill -s editor
+agent-terminal wait -s app 'Ready'                 # text appears
+agent-terminal wait -s app --regex 'error|warning' # regex matches (-r RE; not with TEXT)
+agent-terminal wait -s sh '$ '                     # prompt, trailing space included
+agent-terminal wait -s app 'Loading…' --gone       # spinner/text disappears
+agent-terminal wait -s app -r '[0-9]+%' --gone     # regex no longer matches
+agent-terminal wait -s app --change                # screen changed since last input
+agent-terminal wait -s app --stable 500            # quiet for 500 ms
+agent-terminal wait -s app 'Done' --stable 200     # appears, then quiet
+agent-terminal wait -s job --exit -t 600000        # program exits (exit 0 whatever its status)
+agent-terminal wait -s app 'Ready' --snapshot      # and print the screen
 ```
 
-## Core Workflow
+`wait` prints nothing on success; use the exit code. For `--exit`, the
+program's own status is in `--json` output (`data.exit_code` or
+`data.signal`) and in the snapshot header (`status=exited(1)`). Prefer `wait`/observe
+flags over `sleep`.
 
-1. Spawn the application.
-2. Wait for a reliable readiness signal.
-3. Capture a snapshot.
-4. Inspect `rows[]`, `elements[]`, `cursor`, and `content_hash`.
-5. Interact with `press`, `type`, `click`, or `scroll`.
-6. Re-snapshot or use `--await-change` to confirm the UI changed.
-7. Use `diff snapshot` to compare the current state with a saved snapshot when a structured delta is useful.
-
-## Commands
-
-### Session Management
+## Snapshot recipes
 
 ```bash
-agent-terminal spawn <command>
-agent-terminal spawn --name myapp --cwd /tmp bash
-agent-terminal kill -s myapp
-agent-terminal list-sessions
-agent-terminal daemon
-agent-terminal stop
+agent-terminal snapshot -s app --format text            # header + rows (default when piped)
+agent-terminal snapshot -s app --format text -n         # numbered rows: "12│…"
+agent-terminal snapshot -s app --format text --rows 20:35   # a region (half-open)
+agent-terminal snapshot -s app --format text --rows -3:     # last three rows
+agent-terminal snapshot -s app --format json --rows 0:5 --render text   # structured, no styles
+agent-terminal snapshot -s app --format ansi            # colours, for a human
 ```
 
-### Screen Capture
+Text header: `# session=app size=80x24 cursor=6,0 visible hash=0123456789abcdef status=running`
+(`status=exited(0)` after exit). Trailing blank rows are dropped.
+
+JSON (schema 1): `rows[]` of `{"r":row,"t":text,"spans":[…]}` (blank rows
+omitted), `cursor`, `hash`, `status` (`running`/`exited` + `exit_code` or
+`signal`). Pull fields with jq:
 
 ```bash
-agent-terminal snapshot --format json
-agent-terminal snapshot --format ansi
-agent-terminal snapshot --format json --render text
-agent-terminal snapshot --format json --render text,color
-agent-terminal snapshot -s myapp --format json
+agent-terminal snapshot -s app --format json | jq -r '.rows[] | "\(.r): \(.t)"'
+agent-terminal snapshot -s app --format json | jq -r '.hash'
 ```
 
-Use `--format json` for agents.
-Use `--format ansi` for terminal-readable output.
+Read the rows around what you changed rather than trusting status bars.
 
-### Snapshot History and Diff
-
-Snapshots are automatically saved under the resolved workspace at
-`<workspace>/.agent-terminal/snapshots/<session>/`. Use `--workspace <dir>`
-to override the workspace.
+### Elements and click
 
 ```bash
-# Compare the current state with the previous saved snapshot for the session
-agent-terminal diff snapshot -s myapp
-
-# Compare the current state with an explicit saved baseline
-agent-terminal diff snapshot -s myapp --baseline /tmp/base.json
-
-# Compare two saved snapshots without a live session
-agent-terminal diff snapshot --before /tmp/before.json --after /tmp/after.json
+agent-terminal snapshot -s app --format text --elements
+# … screen rows …
+# @e1 toggle 3,4 w=3 "[x]"
+# @e2 button 9,8 w=8 "[Cancel]"
+agent-terminal click -s app @e2                    # click that element
+agent-terminal click -s app --text 'Save'          # or the first 'Save' on screen
+agent-terminal click -s app 9 12                   # or row 9, column 12 (0-indexed)
 ```
 
-### Input
+- Refs come from the session's last `--elements` snapshot; after the screen
+  changes take a new one (`STALE_REF` otherwise).
+- `click` only works if the program enabled mouse reporting; otherwise
+  `MOUSE_NOT_ENABLED` (exit 7) and nothing is sent — use keys (`Tab`, arrows,
+  `Enter`, `Space`).
+- Elements are heuristics (see `references/element-detection.md`); row text is
+  the ground truth.
+
+## diff
 
 ```bash
-agent-terminal type "hello"
-agent-terminal type -s myapp "literal text"
-
-agent-terminal press Enter
-agent-terminal press Escape
-agent-terminal press Tab
-agent-terminal press ArrowUp
-agent-terminal press Control+C
-agent-terminal press Meta+F
-agent-terminal press -s myapp "Escape : w q Enter"
+agent-terminal snapshot -s app --format text > /dev/null   # baseline = last snapshot
+agent-terminal press -s app Tab --until-change
+agent-terminal diff -s app                                 # what changed (rows, cursor, styles)
+agent-terminal snapshot -s app --save=/tmp/before.json     # keep a baseline on disk
+agent-terminal diff -s app --against /tmp/before.json
 ```
 
-### Interaction
+## Exit codes for control flow
+
+| Exit | Meaning | Typical reaction |
+|---|---|---|
+| 0 | success | continue |
+| 1 | spawn/write/internal failure | read stderr |
+| 2 | bad input: `INVALID_INPUT`, `UNKNOWN_KEY`, `UNSUPPORTED_KEY`, usage | fix the command |
+| 3 | not found: session, element ref, `--text` | `ls`, new `snapshot --elements` |
+| 4 | `TIMEOUT` | snapshot and decide |
+| 5 | `SESSION_EXITED` | program ended; snapshot shows the final screen |
+| 6 | daemon unavailable / `PROTOCOL_MISMATCH` | see Troubleshooting |
+| 7 | `MOUSE_NOT_ENABLED`, `NOT_SUPPORTED` | use keys |
 
 ```bash
-agent-terminal click 5 10
-agent-terminal click -s myapp 10 20
-agent-terminal scroll up
-agent-terminal scroll down 5
+if agent-terminal wait -s sh 'PASS' -t 60000; then echo ok
+else case $? in 4) echo "timed out";; 5) echo "exited";; *) exit 1;; esac; fi
 ```
 
-### Terminal Control
+Errors are on stderr as `error[CODE]: message` plus `hint: …`. With `--json`
+every command prints one line: `{"ok":true,"data":{…}}` or
+`{"ok":false,"error":{"code","message","hint"}}`.
+
+## batch
+
+Several steps over one connection; stops at the first failure
+(`--keep-going` to continue), exit code of the first failing step:
 
 ```bash
-agent-terminal resize 120 40
-agent-terminal resize -s myapp 180 60
-
-agent-terminal wait "Ready"
-agent-terminal wait -r "error|warning"
-agent-terminal wait -t 5000 "Done"
-agent-terminal wait -s editor "~"
+agent-terminal -s sh batch "send 'ls<CR>' --settle 200" "snapshot --format text"
 ```
 
-`wait-for` and `key` remain supported compatibility aliases, but prefer `wait` and `press` in new work.
-
-## Snapshot Output
-
-With `--format json`, the main screen payload is in `rows[]`.
-
-Example shape:
-
-```json
-{
-  "snapshot_id": 42,
-  "size": { "cols": 80, "rows": 24 },
-  "cursor": { "row": 5, "col": 10, "visible": true },
-  "rows": [
-    { "r": 0, "t": "Settings", "spans": [] },
-    { "r": 1, "t": "[Save]  [Cancel]", "spans": [] }
-  ],
-  "elements": [
-    { "kind": "button", "row": 1, "col": 0, "width": 6, "text": "[Save]", "confidence": 0.8 }
-  ],
-  "content_hash": 12345678901234567890
-}
-```
-
-Useful patterns:
-
-```bash
-agent-terminal snapshot --format json | jq -r '.rows[] | "\(.r):\(.t)"'
-agent-terminal snapshot --format json | jq -r '.rows[20:35][] | "\(.r):\(.t)"'
-agent-terminal snapshot --format json | jq -r '[.rows[].t]'
-agent-terminal snapshot --format json | jq '.elements'
-```
-
-Use `--render text` to minimize token usage when style and color are unnecessary.
-
-## Synchronization
-
-### Simple Readiness Wait
-
-Use `wait` when a literal string or regex is enough.
-
-```bash
-agent-terminal wait "Ready"
-agent-terminal wait -r "error|warning"
-```
-
-### Reliable Change Detection
-
-Use `content_hash` plus `--await-change` when you need state transitions, not just string presence.
-
-```bash
-HASH=$(agent-terminal snapshot --format json | jq -r '.content_hash')
-agent-terminal press Enter
-agent-terminal snapshot --format json --await-change "$HASH" --settle 50
-```
-
-This is better than guessing with `sleep`.
-
-### Streaming Or Progressively Updating Apps
-
-For AI tools and other streaming TUIs, use a longer settle window.
-
-```bash
-HASH=$(agent-terminal snapshot -s ai --format json | jq -r '.content_hash')
-agent-terminal type -s ai "explain this screen"
-agent-terminal press -s ai Enter
-agent-terminal snapshot -s ai --format json --await-change "$HASH" --settle 3000 -t 60000
-```
-
-## Element Detection
-
-`elements[]` is read-only context to help you understand the screen.
-Use keyboard navigation or typed input for reliable interaction.
-
-```bash
-agent-terminal snapshot --format json | jq '.elements[] | {kind, text, row, col, checked}'
-agent-terminal press Tab
-agent-terminal press Space
-agent-terminal press Enter
-```
-
-Elements are useful, but row text is often the ground truth.
-
-## Deterministic Vs Realistic Sessions
-
-Choose intentionally:
-
-- Deterministic session: minimal startup, fewer surprises, easier debugging.
-- Realistic session: normal user environment, more representative behavior, more noise.
-
-When behavior is confusing, start with the smallest deterministic repro that still demonstrates the issue. Then confirm the result in the realistic session.
-
-## Verify The Subject Under Test
-
-If multiple copies, wrappers, installs, or startup paths may exist, prove which subject you actually launched before trusting the result.
-
-Examples of ambiguity:
-
-- wrapper script vs underlying binary
-- local workspace build vs installed copy
-- alternate config or startup profile
-- one session accidentally targeted instead of another
-
-Do not trust a verification run until you have removed that ambiguity.
-
-## Prefer Localized Screen Inspection
-
-Do not over-trust status bars, prompts, headers, dashboards, or other global chrome.
-When verifying behavior, inspect the exact `rows[]` around the area of interest.
-
-```bash
-agent-terminal snapshot --format json | jq -r '.rows[20:35][] | "\(.r):\(.t)"'
-```
-
-This is often more reliable than inferring state from the bottom status line.
-
-## Minimal Repros
-
-If a UI primitive behaves strangely, isolate that primitive in a tiny session before assuming the target app is wrong.
-
-Good use cases:
-
-- keyboard timing problems
-- click coordinate confusion
-- screen updates that disappear after redraw
-- hover/focus behavior that seems inconsistent
-
-Small reproductions separate:
-
-- tool behavior
-- app behavior
-- automation mistakes
-
-## Example: Edit A File
-
-```bash
-agent-terminal spawn --name editor vim /tmp/hello.txt
-agent-terminal wait -s editor "hello.txt"
-HASH=$(agent-terminal snapshot -s editor --format json | jq -r '.content_hash')
-agent-terminal press -s editor i
-agent-terminal type -s editor "Hello from agent-terminal!"
-agent-terminal snapshot -s editor --format json --await-change "$HASH" --settle 50
-agent-terminal press -s editor Escape
-agent-terminal type -s editor ":wq"
-agent-terminal press -s editor Enter
-```
-
-## Example: Dialog Checklist
-
-```bash
-agent-terminal spawn --name opts dialog --checklist "Select features:" 12 50 4 \
-  "notifications" "Push notifications" on \
-  "darkmode" "Dark mode theme" off
-
-SNAP=$(agent-terminal snapshot -s opts --format json)
-HASH=$(echo "$SNAP" | jq -r '.content_hash')
-echo "$SNAP" | jq '.elements[] | select(.kind == "toggle")'
-
-agent-terminal press -s opts ArrowDown
-agent-terminal press -s opts Space
-agent-terminal snapshot -s opts --format json --await-change "$HASH" --settle 50
-agent-terminal press -s opts Enter
-```
-
-## Example: AI TUI
-
-```bash
-agent-terminal spawn --name ai opencode
-agent-terminal wait -s ai "Ask anything" -t 15000
-HASH=$(agent-terminal snapshot -s ai --format json | jq -r '.content_hash')
-agent-terminal type -s ai "summarize the repo"
-agent-terminal press -s ai Enter
-agent-terminal snapshot -s ai --format json --await-change "$HASH" --settle 3000 -t 60000
-agent-terminal scroll -s ai up 20
-agent-terminal snapshot -s ai --format ansi
-```
+Steps can also come from stdin, one per line, as command lines or JSON argv
+arrays: `["press","Down","--repeat","3"]`.
 
 ## Sessions
 
-Each session has its own PTY, screen buffer, and child process.
-
 ```bash
-agent-terminal spawn --name monitoring htop
-agent-terminal spawn --name editor vim file.txt
-agent-terminal snapshot -s monitoring --format json
-agent-terminal press -s editor Control+S
-agent-terminal kill -s editor
+agent-terminal spawn --name ed --size 120x40 -- vim notes.md
+agent-terminal spawn --name t --cwd /srv/app --env DEBUG=1 -- ./run.sh
+agent-terminal ls                    # NAME STATUS PID SIZE AGE COMMAND
+agent-terminal resize -s ed 160x50
+agent-terminal close ed              # kill + remove
+agent-terminal stop                  # daemon and all sessions
 ```
 
-## References
+The program gets your environment and current directory. Exited sessions
+keep their final screen (`snapshot`, `wait --exit`, `diff` still work) until
+`close`, or 10 minutes. More: `references/session-management.md`.
 
-Use the bundled references when you need more detail:
+## Troubleshooting
 
-- `references/session-management.md`
-- `references/key-input.md`
-- `references/element-detection.md`
+- **`UNKNOWN_KEY`** — a `<Name>` that isn't a key (`<Foo>`); the error suggests
+  the closest name. For a literal `<Foo>` use `type '<Foo>'` or `send '<lt>Foo>'`.
+- **`UNSUPPORTED_KEY`** — the key exists but the program's terminal mode
+  can't express it (e.g. `C-S-c`, `S-Enter`, `C-Tab`, `C-1`, Super). Classic
+  terminals send the same bytes for `C-S-c` and `C-c`; agent-terminal refuses
+  instead of silently dropping a modifier. It works once the program enables
+  the kitty keyboard protocol or modifyOtherKeys. Otherwise pick a different
+  binding.
+- **`MOUSE_NOT_ENABLED`** — the program didn't turn on mouse reporting; use keys.
+- **`SESSION_EXITED`** — the program has ended. `snapshot` shows the final
+  screen and status; `close` it and `spawn` again.
+- **`PROTOCOL_MISMATCH`** — a daemon from another agent-terminal version is
+  running sessions. `agent-terminal stop` (kills them), then retry.
+- **`AMBIGUOUS_SESSION` / `NO_SESSION`** — pass `-s NAME`; `ls` lists sessions.
+- **Nothing happens after input** — check the screen (`snapshot`), check you
+  targeted the right session, try `--delay 20` for slow apps.
+- **Daemon log** — `{runtime dir}/{instance}.log`; client logs: `AGENT_TERMINAL_LOG=debug`.
 
-## Templates
+## Good habits
 
-Available templates:
+- Start with a deterministic program (`bash --noprofile --norc -i`,
+  `nvim --clean`) when debugging; confirm in the realistic setup after.
+- Prove which binary/config you launched before trusting a result.
+- Isolate a strange behaviour in a tiny session before blaming the app.
+- Use separate `--instance NAME` daemons for parallel, independent runs.
 
-- `templates/vim-workflow.sh`
-- `templates/dialog-interaction.sh`
-- `templates/multi-session.sh`
-- `templates/element-detection.sh`
+## Bundled docs
+
+`agent-terminal skill --list` shows everything; `agent-terminal skill NAME`
+prints one:
+
+- `agent-terminal/references/key-notation` — full key reference and encodings
+- `agent-terminal/references/session-management` — sessions, instances, lifecycle
+- `agent-terminal/references/element-detection` — element heuristics
+- `agent-terminal-nvim` — Neovim-specific verification
+- Templates: `templates/*.sh` (vim, dialog, multi-session, elements)

@@ -1,287 +1,196 @@
-# Session Management
+# Session management
 
-agent-terminal manages multiple isolated terminal sessions, each running its own TUI application with independent state.
+A **session** is one program running in its own PTY, with its own emulated
+screen, owned by the agent-terminal daemon. Sessions are addressed by name (or
+id) with `-s NAME`.
 
-## CRITICAL: Flag Positioning
-
-**All flags MUST come BEFORE positional arguments.** This applies to `--name`, `-s`/`--session`, and all other options:
-
-```bash
-# CORRECT
-agent-terminal spawn --name myapp vim file.txt
-agent-terminal press -s myapp Enter
-agent-terminal snapshot -s myapp --format json --render text
-
-# WRONG - flags after positional args get passed to the command, not agent-terminal
-agent-terminal spawn vim file.txt --name myapp   # --name goes to vim, session uses "default"
-agent-terminal press Enter -s myapp              # -s is ignored, targets wrong session
-```
-
----
-
-## Session Basics
-
-Each session has:
-- **PTY**: Pseudo-terminal for the application
-- **Screen buffer**: Terminal emulator state
-- **Child process**: The running application
-
-## Creating Sessions
-
-### Default Session
-
-The first spawn without `--name` creates the `default` session:
+## Spawning
 
 ```bash
-agent-terminal spawn htop
-# Creates session named "default"
-
-agent-terminal snapshot
-# Snapshots the "default" session
+agent-terminal spawn -- htop                              # named "default" (or s1, s2, … if taken)
+agent-terminal spawn --name ed -- vim notes.md
+agent-terminal spawn --name ed2 --size 160x50 --term direct -- nvim notes.md
+agent-terminal spawn --name job --cwd /srv/app --env RUST_LOG=debug --env PORT=0 -- cargo run
+agent-terminal spawn --name pure --clean-env -- bash --noprofile --norc -i
 ```
 
-### Named Sessions
+- Everything after `--` is the program and its arguments, passed as-is.
+  Without `--` the command fails with a hint showing the corrected command.
+  agent-terminal's own options go before `--`.
+- `spawn` prints the session name (`{"ok":true,"data":{"session":"ed","id":"…"}}`
+  with `--json`).
 
-Use `--name` for multiple concurrent sessions. **Note:** `--name` must come before the command:
+### Names
+
+- Default: `default` if no session has that name, else `s1`, `s2`, …
+- Allowed: `[A-Za-z0-9_-]`, 1–64 characters, not starting with `-`; a name
+  can't equal another session's id. Taken names fail with `DUPLICATE_SESSION`.
+
+### Environment and working directory
+
+The program starts with **your** environment and **your** current directory
+(the shell where you ran `spawn`), not the daemon's:
+
+- `--cwd DIR` — start somewhere else (relative paths are resolved against
+  your current directory).
+- `--env K=V` — add or override a variable (repeatable).
+- `--clean-env` — start from only `PATH`, `HOME`, `USER`, `LANG`, `LC_*`,
+  `SHELL` (plus any `--env`). Useful for reproducible runs.
+- `TERM`/`COLORTERM` always come from `--term`:
+  `mono` (xterm-mono), `basic` (xterm), `16color` (xterm-16color),
+  `256color` (xterm-256color, default), `direct` (xterm-direct +
+  `COLORTERM=truecolor`).
+- `AGENT_TERMINAL_*` variables are removed from the program's environment.
+
+### Size
+
+`--size COLSxROWS`, default `80x24`, each dimension 1–500. Change it later with
+`resize`:
 
 ```bash
-agent-terminal spawn --name monitoring htop
-agent-terminal spawn --name editor vim file.txt
-agent-terminal spawn --name git lazygit
+agent-terminal resize -s ed 120x40
+agent-terminal resize -s ed 120 40 --until-change --settle 100
 ```
 
-### Session Naming Rules
-
-- Names are sanitized (alphanumeric, hyphens, underscores)
-- Path traversal attempts (`../`) are rejected
-- Names must be unique per daemon instance
-
-## Targeting Sessions
-
-Use `-s` or `--session` to target a specific session:
+## Targeting
 
 ```bash
-# Snapshot specific session
-agent-terminal snapshot -s monitoring
-
-# Send key to specific session
-agent-terminal press -s editor Control+S
-
-# Send key in specific session
-agent-terminal press -s git Enter
-
-# Kill specific session
-agent-terminal kill -s monitoring
+agent-terminal snapshot -s ed
+AGENT_TERMINAL_SESSION=ed agent-terminal snapshot     # same, via the environment
 ```
 
-Without `-s`, commands target the default session. Set `AGENT_TERMINAL_SESSION` if you want a different default without passing `-s` each time.
+Without `-s` (or `AGENT_TERMINAL_SESSION`):
 
-## Listing Sessions
+1. the session named `default`, if it exists;
+2. else the only session, if there is exactly one;
+3. else `NO_SESSION` (none) or `AMBIGUOUS_SESSION` (several; the message lists
+   them). Both exit 3.
+
+An unknown name is `SESSION_NOT_FOUND` (exit 3).
+
+## Listing
 
 ```bash
-agent-terminal list-sessions
+agent-terminal ls
 ```
 
-Output:
-```json
-{
-  "sessions": [
-    { "id": "abc123", "name": "monitoring", "command": "htop" },
-    { "id": "def456", "name": "editor", "command": "vim file.txt" },
-    { "id": "ghi789", "name": "git", "command": "lazygit" }
-  ]
-}
+```
+NAME     STATUS     PID    SIZE    AGE  COMMAND
+default  running    41872  80x24   5m   htop
+ed       exited(0)  41901  120x40  2m   vim notes.md
 ```
 
-## Session Lifecycle
+With `--json`: `data.sessions[]` with `id`, `name`, `command` (argv array),
+`created_at`, `status` (`running`/`exited`), `exit_code` or `signal` and
+`exited_at` once exited, `pid`, `cols`, `rows`.
 
-### Spawn
+## Session status and exited sessions
+
+A session is `running` until its program exits, then `exited` — with an exit
+code (`exited(0)`, `exited(1)`) or a signal (`exited(SIGTERM)`).
+
+An exited session is **kept**, with its final screen:
+
+- `snapshot` shows the final screen; the header says `status=exited(0)` and
+  JSON has `"status":"exited","exit_code":0`.
+- `wait --exit` returns once the program has exited (immediately if it
+  already has) and exits 0 whatever the program's status; with `--json`,
+  `data.exit_code` (or `data.signal`) holds it.
+- `wait TEXT` / `--regex` on an exited session checks the final screen once
+  and fails with `SESSION_EXITED` (exit 5) if the text isn't there — it won't
+  wait for output that can never come.
+- `diff` still works.
+- Input (`send`, `type`, `press`, `click`, `scroll`) and `resize` fail with
+  `SESSION_EXITED` (exit 5).
+
+Exited sessions are removed by `close`, or automatically **10 minutes** after
+the exit.
 
 ```bash
-agent-terminal spawn --name myapp my-command arg1 arg2
+agent-terminal spawn --name t -- cargo test
+agent-terminal wait -s t --exit -t 600000
+agent-terminal snapshot -s t --format text --rows -15:    # the summary
+agent-terminal close t
 ```
 
-1. Daemon creates PTY
-2. Forks child process with command
-3. Initializes terminal emulator (default: 80x24)
-4. Returns session ID
-
-### Active Use
-
-While a session is active:
-- Screen buffer updates on process output
-- Cursor position is tracked
-- Terminal size can be changed with `resize`
-
-### Process Exit
-
-When the child process exits:
-- Session is marked for cleanup
-- Cleanup happens within 500ms
-- Session is removed from list
-
-### Manual Kill
+## Closing
 
 ```bash
-agent-terminal kill -s myapp
+agent-terminal close ed        # by name
+agent-terminal close -s ed     # same
+agent-terminal close           # the implicit session (default / the only one)
+agent-terminal stop            # every session and the daemon
 ```
 
-Sends SIGTERM to the child process, then cleans up.
+`close` kills the program if it is still running and removes the session. A
+kill sends SIGHUP to the program's process group, then SIGTERM after 100 ms,
+then SIGKILL after another 400 ms. `stop` closes all sessions and shuts the
+daemon down.
 
-## Multi-Session Patterns
+## The daemon and instances
 
-### Parallel Monitoring
+The daemon starts automatically on the first command and exits after **5
+minutes** with no running sessions and no client connections.
 
-Run multiple apps and switch between them:
+An **instance** is one daemon with its own socket and its own set of sessions,
+selected with `--instance NAME` or `AGENT_TERMINAL_INSTANCE` (default
+`default`). Instances never see each other's sessions, so independent jobs
+(e.g. parallel test runs) can use the same session names safely:
 
 ```bash
-# Start apps (--name before command)
-agent-terminal spawn --name cpu htop
-agent-terminal spawn --name io iotop
-agent-terminal spawn --name net nethogs
-
-# Check each
-agent-terminal snapshot -s cpu --format json --render text
-agent-terminal snapshot -s io --format json --render text
-agent-terminal snapshot -s net --format json --render text
-
-# Clean up
-agent-terminal kill -s cpu
-agent-terminal kill -s io
-agent-terminal kill -s net
+agent-terminal --instance ci-1 spawn --name app -- ./app
+agent-terminal --instance ci-1 stop
 ```
 
-### Editor + Preview
+Instance names use the same rules as session names; invalid names are
+`INVALID_INPUT`.
 
-Edit a file while watching output:
+### Runtime directory
+
+The first of:
+
+1. `$AGENT_TERMINAL_SOCKET_DIR`
+2. `$XDG_RUNTIME_DIR/agent-terminal`
+3. `$TMPDIR/agent-terminal-$UID` (or `/tmp/agent-terminal-$UID`)
+
+It contains `{instance}.sock`, `{instance}.lock`, `{instance}.pid` and the
+daemon log `{instance}.log` (truncated at start-up when over 1 MiB). The
+directory must belong to you and not be a symlink; directories agent-terminal
+creates are mode 0700.
+
+### Versions
+
+Each client checks the daemon's protocol version. After an upgrade, an old
+daemon with no running sessions is replaced automatically. If it still has
+running sessions you get `PROTOCOL_MISMATCH` (exit 6); `agent-terminal stop`
+kills them and the next command starts a fresh daemon.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_TERMINAL_SESSION` | Default for `-s` |
+| `AGENT_TERMINAL_INSTANCE` | Default for `--instance` |
+| `AGENT_TERMINAL_JSON` | `1` = `--json` |
+| `AGENT_TERMINAL_SOCKET_DIR` | Runtime directory |
+| `AGENT_TERMINAL_LOG` | Client log filter (stderr, default `warn`); falls back to `RUST_LOG` |
+
+## Patterns
+
+Several sessions side by side — always name them and pass `-s`:
 
 ```bash
-# Start editor (--name before command)
-agent-terminal spawn --name editor vim main.py
-
-# Start file watcher
-agent-terminal spawn --name preview watch -n1 python main.py
-
-# Edit
-agent-terminal press -s editor i
-agent-terminal type -s editor "print('hello')"
-agent-terminal press -s editor Escape
-agent-terminal type -s editor ":w"
-agent-terminal press -s editor Enter
-
-# Check preview
-agent-terminal snapshot -s preview --format json --render text
+agent-terminal spawn --name ed -- vim main.py
+agent-terminal spawn --name run --env PS1='$ ' -- bash --noprofile --norc -i
+agent-terminal send -s ed 'iprint("hi")<Esc>:w<CR>'
+agent-terminal wait -s run '$ '
+agent-terminal send -s run 'python main.py<CR>' --until hi
+agent-terminal close ed
+agent-terminal close run
 ```
 
-### Pipeline Workflow
-
-Sequential operations across sessions:
+Clean up in scripts with a trap:
 
 ```bash
-# Setup (--name before command)
-agent-terminal spawn --name worker bash
-
-# Run commands
-agent-terminal type -s worker "curl -s https://api.example.com > data.json"
-agent-terminal press -s worker Enter
-agent-terminal wait -s worker "$"  # Wait for prompt
-
-agent-terminal type -s worker "jq '.items[]' data.json"
-agent-terminal press -s worker Enter
-agent-terminal wait -s worker "$"
-
-# Get output
-agent-terminal snapshot -s worker --format json --render text
+trap 'agent-terminal close app >/dev/null 2>&1 || true' EXIT
 ```
-
-## Session Isolation
-
-Sessions are fully isolated:
-- Separate PTY file descriptors
-- Independent screen buffers
-- Independent cursor positions
-- No shared state between sessions
-
-This means:
-- Killing session A doesn't affect session B
-- Each session can have different terminal sizes
-- Snapshots from one session don't affect others
-
-## Daemon Lifecycle
-
-The daemon manages all sessions:
-
-### Auto-Start
-
-The daemon starts automatically on the first command:
-
-```bash
-agent-terminal spawn vim  # Starts daemon if not running
-```
-
-### Auto-Stop
-
-After 5 minutes with no active sessions, the daemon shuts down automatically.
-
-### Manual Control
-
-```bash
-agent-terminal daemon     # Manually start daemon
-agent-terminal stop       # Stop daemon and all sessions
-```
-
-## Runtime paths
-
-The daemon resolves its runtime directory in this priority order, then stores per-session socket and PID files there as `{session}.sock` and `{session}.pid`:
-
-1. `$AGENT_TERMINAL_SOCKET_DIR/{session}.sock`
-2. `$XDG_RUNTIME_DIR/agent-terminal/{session}.sock`
-3. `~/.agent-terminal/{session}.sock`
-4. `/tmp/agent-terminal/{session}.sock`
-
-## Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `AGENT_TERMINAL_SESSION` | Default session name for all commands |
-| `AGENT_TERMINAL_SOCKET_DIR` | Override socket directory |
-
-Example:
-
-```bash
-export AGENT_TERMINAL_SESSION=editor
-agent-terminal snapshot  # Targets "editor" session without -s flag
-```
-
-## Error Handling
-
-### Session Not Found
-
-```json
-{
-  "code": "SESSION_NOT_FOUND",
-  "message": "Session 'myapp' not found",
-  "suggestion": "Run 'agent-terminal list-sessions' to see available sessions"
-}
-```
-
-### Session Already Exists
-
-Attempting to spawn with a name that's already in use:
-
-```json
-{
-  "code": "SESSION_EXISTS",
-  "message": "Session 'myapp' already exists",
-  "suggestion": "Use a different name or kill the existing session first"
-}
-```
-
-## Best Practices
-
-1. **Put --name before command**: `agent-terminal spawn --name myapp cmd` (not after)
-2. **Use meaningful names**: `--name editor` is better than `--name s1`
-3. **Clean up when done**: Kill sessions you're finished with
-4. **Don't rely on default**: For multi-session work, always name your sessions
-5. **Check session exists**: Use `list-sessions` before targeting
-6. **Handle process exit**: Sessions auto-cleanup, but check if your command is still running
