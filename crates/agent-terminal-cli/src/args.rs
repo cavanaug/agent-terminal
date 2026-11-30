@@ -460,8 +460,14 @@ pub struct TypeArgs {
     #[arg(required = true, num_args = 1.., value_name = "TEXT")]
     pub text: Vec<String>,
 
-    /// Bracketed paste: auto = only multi-line/control text, always, never
-    #[arg(long, value_enum, default_value_t = PasteMode::Auto)]
+    /// Bracketed paste if the program enabled it: auto (multi-line or control text only), always, never
+    #[arg(
+        long,
+        value_enum,
+        value_name = "auto|always|never",
+        hide_possible_values = true,
+        default_value_t = PasteMode::Auto
+    )]
     pub paste: PasteMode,
 
     #[command(flatten)]
@@ -916,6 +922,14 @@ mod tests {
             Commands::Type(args) => assert_eq!(args.paste, PasteMode::Never),
             other => panic!("{other:?}"),
         }
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("type")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("Possible values"), "{help}");
+        assert!(help.contains("--paste <auto|always|never>"), "{help}");
     }
 
     #[test]

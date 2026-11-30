@@ -294,13 +294,18 @@ fn settle_returns_after_a_quiet_period() {
 #[test]
 fn wait_gone_stable_and_trailing_space() {
     let sb = Sandbox::new();
+    // Each keypress advances one stage: prompt → Loading → Done.
     sb.spawn(
         "g",
-        "printf 'P> '; sleep 0.3; printf '\\rLoading'; sleep 0.5; printf '\\033[2J\\033[HDone'; sleep 30",
+        "stty -echo -icanon min 1; printf 'P> '; head -c1 >/dev/null; \
+         printf '\\rLoading'; head -c1 >/dev/null; \
+         printf '\\033[2J\\033[HDone'; sleep 30",
     );
     // Untrimmed screen text: the trailing space of the prompt matches.
     sb.ok(&["wait", "-s", "g", "P> ", "-t", "10000"]);
-    sb.wait_text("g", "Loading");
+    sb.ok(&["press", "-s", "g", "x", "--until", "Loading", "-t", "10000"]);
+    sb.fails(4, &["wait", "-s", "g", "--gone", "Loading", "-t", "300"]);
+    sb.ok(&["press", "-s", "g", "x"]);
     sb.ok(&["wait", "-s", "g", "--gone", "Loading", "-t", "10000"]);
     assert!(sb.screen("g").contains("Done"));
     sb.ok(&[
