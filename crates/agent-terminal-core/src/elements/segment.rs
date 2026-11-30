@@ -113,15 +113,6 @@ pub fn segment_grid<G: ScreenGrid + ?Sized>(grid: &G) -> Vec<Cluster> {
         .collect()
 }
 
-/// Segment a grid, dropping whitespace-only clusters.
-#[must_use]
-pub fn segment<G: ScreenGrid + ?Sized>(grid: &G) -> Vec<Cluster> {
-    segment_grid(grid)
-        .into_iter()
-        .filter(|c| !c.is_whitespace_only())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,7 +156,10 @@ mod tests {
         grid.style_range(0, 0, 4, inverse);
         grid.style_range(0, 9, 17, inverse);
 
-        let clusters = segment(&grid);
+        let clusters: Vec<Cluster> = segment_grid(&grid)
+            .into_iter()
+            .filter(|c| !c.is_whitespace_only())
+            .collect();
 
         assert!(clusters.iter().all(|c| !c.is_whitespace_only()));
         let texts: Vec<&str> = clusters.iter().map(|c| c.text.as_str()).collect();

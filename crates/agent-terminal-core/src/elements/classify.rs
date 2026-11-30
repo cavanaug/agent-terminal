@@ -8,11 +8,12 @@
 //!
 //! Adjacent clusters on a row that are all inverse video, or that all share the
 //! same non-default background colour, are merged into one segment. Such a
-//! segment is a *highlight* when its trimmed text is non-empty, not only
-//! box-drawing/block characters, at most [`MAX_HIGHLIGHT_WIDTH`] columns wide,
-//! and narrower than the full screen width. A background-colour segment is
-//! additionally rejected when the rows directly above or below carry the same
-//! background at both of its edges (a panel, not a highlight).
+//! segment is a *highlight* when its trimmed text is non-empty and not only
+//! box-drawing/block characters, and the whole (untrimmed) run is at most
+//! [`MAX_HIGHLIGHT_WIDTH`] columns wide and narrower than the full screen.
+//! A background-colour segment is additionally rejected when the rows
+//! directly above or below carry the same background at both of its edges
+//! (a panel, not a highlight).
 //!
 //! # Rule priority (highest to lowest), per segment
 //!
@@ -25,7 +26,8 @@
 //!    one element per token, classified with rules 1–3 plus empty bracket
 //!    fields (`[      ]`) → Input
 //! 5. Highlight segment with no tokens → Button, focused (inverse 1.0,
-//!    background colour 0.7)
+//!    background colour 0.7), unless its text is or contains a
+//!    non-interactive bracket (below)
 //!
 //! Confidence: toggles 1.0; bracket buttons 0.8; underscore/empty-field
 //! inputs 0.6. An element under the cursor, or a token inside a highlight,
@@ -33,8 +35,10 @@
 //! (cursor: 1.0).
 //!
 //! Bracketed tokens are never elements when they are status tags (`[INFO]`,
-//! `[WARN]`, …), numeric tags (`[1]`, `[2/5]`, `[50%]`), URLs (`<https://…>`),
-//! progress bars (`[=====>   ]`) or contain box-drawing/block characters.
+//! `[warn]`, …, case-insensitive), numeric tags (`[1]`, `[2/5]`, `[50%]`,
+//! `[2026-11-29]`), URLs (`<https://…>`), progress bars (`[=====>   ]`) or
+//! contain box-drawing/block characters. `(…)`/`<…>` labels with more than
+//! two words are not buttons.
 
 use crate::elements::segment::{display_width, Cluster};
 use crate::elements::style::{CellStyle, Color};
@@ -64,7 +68,7 @@ const CONF_UNDERSCORE: f32 = 0.6;
 /// Confidence for an element under the cursor.
 const CONF_CURSOR: f32 = 1.0;
 
-/// Bracket contents that are log/status tags, not buttons (exact, uppercase).
+/// Bracket contents that are log/status tags, not buttons (case-insensitive).
 const STATUS_TAGS: &[&str] = &[
     "INFO", "WARN", "WARNING", "ERROR", "ERR", "DEBUG", "TRACE", "FATAL", "CRIT", "CRITICAL",
     "NOTICE", "NOTE", "PASS", "PASSED", "FAIL", "FAILED", "SKIP", "SKIPPED", "DONE", "TODO",
@@ -241,18 +245,21 @@ fn is_box_drawing(c: char) -> bool {
     ('\u{2500}'..='\u{259F}').contains(&c)
 }
 
-/// Bracket interior is a status tag such as `INFO` or `WARN`.
+/// Bracket interior is a status tag such as `INFO` or `warn` (case-insensitive).
 fn is_status_tag(interior: &str) -> bool {
-    STATUS_TAGS.contains(&interior.trim())
+    let label = interior.trim();
+    STATUS_TAGS
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(label))
 }
 
-/// Bracket interior is numeric (`1`, `2/5`, `50%`, `12:30`).
+/// Bracket interior is numeric (`1`, `2/5`, `50%`, `12:30`, `2026-11-29`).
 fn is_numeric_tag(interior: &str) -> bool {
     let trimmed = interior.trim();
     trimmed.chars().any(|c| c.is_ascii_digit())
         && trimmed
             .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '/' | ',' | '.' | ':' | '%' | ' '))
+            .all(|c| c.is_ascii_digit() || matches!(c, '/' | ',' | '.' | ':' | '%' | '-' | ' '))
 }
 
 /// Text looks like a URL.
@@ -310,15 +317,23 @@ fn is_checkbox_pattern(text: &str) -> Option<bool> {
     None
 }
 
+/// Maximum words in a `(…)` / `<…>` button label; longer runs are prose or
+/// comparisons (`(see the docs)`, `a < b and c > d`).
+const MAX_PAREN_ANGLE_WORDS: usize = 2;
+
 /// Single bracket button: `[OK]`, `<Cancel>`, `(Confirm)`, `【确认】`.
 ///
 /// Requires exactly one pair of matching brackets with a non-blank label that
 /// is not checkbox or progress-bar content and not a non-interactive tag.
+/// `(…)` and `<…>` labels must have at most [`MAX_PAREN_ANGLE_WORDS`] words.
 fn is_button_pattern(text: &str) -> bool {
     let Some((opener, interior, closer)) = bracket_parts(text) else {
         return false;
     };
     if interior.contains(opener) || interior.contains(closer) {
+        return false;
+    }
+    if matches!(opener, '(' | '<') && interior.split_whitespace().count() > MAX_PAREN_ANGLE_WORDS {
         return false;
     }
     if is_checkbox_pattern(text).is_some() || is_progress_bar_content(interior) {
@@ -447,7 +462,7 @@ fn build_segments(clusters: &[Cluster], ctx: &ClassifyContext) -> Vec<Segment> {
                 continue;
             }
             let qualifies = key != MergeKey::Plain
-                && display_width(trimmed) <= MAX_HIGHLIGHT_WIDTH
+                && width <= MAX_HIGHLIGHT_WIDTH
                 && ctx.screen_cols.is_none_or(|cols| width < cols)
                 && !trimmed
                     .chars()
@@ -568,7 +583,15 @@ fn extract_elements(segment: &Segment, ctx: &ClassifyContext) -> Vec<Element> {
         return elements;
     }
 
-    // Rule 5: highlight without tokens is a focused button.
+    // Rule 5: highlight without tokens is a focused button, unless it is (or
+    // contains) a non-interactive bracket such as a status tag.
+    let has_non_interactive = is_non_interactive_bracket(trimmed)
+        || extract_bracketed_tokens(trimmed)
+            .iter()
+            .any(|token| is_non_interactive_bracket(&token.text));
+    if has_non_interactive {
+        return Vec::new();
+    }
     if let Some(confidence) = segment.highlight.confidence() {
         return vec![element(
             ElementKind::Button,
@@ -809,6 +832,55 @@ mod tests {
                 "{line} should not be an element"
             );
         }
+    }
+
+    #[test]
+    fn highlight_limit_uses_untrimmed_run_width() {
+        // 79-col inverse bar on an 80-col screen.
+        let bar = format!(" {:<78}", "main.rs");
+        let mut grid = SimpleGrid::from_text(&[&bar], 80);
+        grid.style_range(0, 0, 79, CellStyle::new().with_inverse(true));
+        assert!(detect(&grid, &ClassifyContext::new()).is_empty());
+
+        // 60-col inverse run with a centred short label.
+        let centred = format!("{:^60}", "Save");
+        let mut grid = SimpleGrid::from_text(&[&centred], 80);
+        grid.style_range(0, 0, 60, CellStyle::new().with_inverse(true));
+        assert!(detect(&grid, &ClassifyContext::new()).is_empty());
+    }
+
+    #[test]
+    fn status_tags_in_highlights_are_not_buttons() {
+        let mut grid = SimpleGrid::from_text(&["[INFO]", "", "[INFO] hi", "", "[1] x"], 40);
+        grid.style_range(0, 0, 6, CellStyle::new().with_inverse(true));
+        grid.style_range(2, 0, 9, CellStyle::new().with_bg(Color::indexed(4)));
+        grid.style_range(4, 0, 5, CellStyle::new().with_inverse(true));
+        let elements = detect(&grid, &ClassifyContext::new());
+        assert!(elements.is_empty(), "{elements:?}");
+    }
+
+    #[test]
+    fn status_tags_case_insensitive_and_dates() {
+        let ctx = ClassifyContext::new();
+        for text in ["[info]", "[Warn]", "[2026-11-29]", "(2026-11-29 12:30)"] {
+            assert!(classify(vec![cluster(text)], &ctx).is_empty(), "{text}");
+        }
+        // A checkbox with '-' still works.
+        assert_eq!(
+            first(cluster("[-]"), &ctx).unwrap().kind,
+            ElementKind::Toggle
+        );
+    }
+
+    #[test]
+    fn paren_and_angle_labels_limited_to_two_words() {
+        let ctx = ClassifyContext::new();
+        assert!(classify(vec![cluster("if a < b and c > d")], &ctx).is_empty());
+        assert!(classify(vec![cluster("(see the docs)")], &ctx).is_empty());
+        assert_eq!(classify(vec![cluster("<Go Back>")], &ctx).len(), 1);
+        assert_eq!(classify(vec![cluster("(Submit)")], &ctx).len(), 1);
+        // Square brackets are not limited.
+        assert_eq!(classify(vec![cluster("[Save and exit]")], &ctx).len(), 1);
     }
 
     #[test]
