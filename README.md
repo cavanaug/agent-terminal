@@ -238,7 +238,8 @@ agent-terminal snapshot --save=/tmp/before.json
 - Text and ANSI start with a header line, e.g.
   `# session=sh size=80x24 cursor=6,0 visible hash=0123456789abcdef status=running`
   (`status=exited(0)` after exit). With `--elements`, lines like
-  `# @e2 button 0,8 w=8 "[Cancel]"` are appended.
+  `# @e2 button 0,8 w=8 "[Cancel]"` are appended (followed by `focused`,
+  `checked` or `unchecked` when they apply).
 - `--save` writes the full JSON snapshot to `PATH`, or to
   `$XDG_STATE_HOME/agent-terminal/snapshots/{session}/{timestamp}.json`
   (50 most recent kept). The path goes to stderr (`data.saved` with `--json`).
@@ -281,13 +282,17 @@ diff over row text (0-based row numbers) plus `# cursor 6,0 -> 7,2` and
 `# style changed rows: 3,4` lines; nothing when the screen is unchanged.
 
 ```
-@@ -0,1 +0,3 @@
--$
+@@ -0,3 +0,3 @@
 +$ ls
 +Cargo.toml  README.md  crates
-+$
+ $
+-
+-
 # cursor 0,2 -> 2,2
 ```
+
+Both screens are compared over the same number of rows (blank rows included),
+so blank rows can show up as removed or added lines.
 
 ## batch
 
@@ -357,7 +362,9 @@ agent-terminal (CLI) ── Unix socket ──▶ daemon (auto-started)
   `AGENT_TERMINAL_*` variables), not the daemon's.
 - After an upgrade, a daemon from another version is replaced automatically
   when it has no running sessions; otherwise you get `PROTOCOL_MISMATCH` —
-  run `agent-terminal stop` (this kills its sessions).
+  run `agent-terminal stop` (this kills its sessions). A 0.2 daemon is never
+  replaced automatically, even when idle: it always reports
+  `PROTOCOL_MISMATCH` until you run `agent-terminal stop`.
 
 | Variable | Meaning |
 |---|---|

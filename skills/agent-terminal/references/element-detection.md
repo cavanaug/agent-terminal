@@ -289,9 +289,11 @@ agent-terminal press -s app Space --until-change --settle 100
 agent-terminal snapshot -s app --format json --elements \
     | jq '.elements[] | {ref, kind, text, checked, focused}'
 
-# 5. Activate a button by ref from that snapshot (e.g. <  OK  > as e3);
-#    if the program has no mouse support, use keys instead (Tab / Enter)
-agent-terminal click -s app @e3
+# 5. Activate the OK button by its ref in a fresh snapshot (here `<  OK  >`);
+#    if the program has no mouse support (exit 7), use keys instead (Enter)
+REF=$(agent-terminal snapshot -s app --format json --elements \
+    | jq -r 'first(.elements[] | select(.kind == "button" and (.text | test("OK")))) | .ref')
+agent-terminal click -s app "@$REF"
 
 # 6. Cleanup
 agent-terminal close app

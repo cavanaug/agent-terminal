@@ -163,7 +163,9 @@ creates are mode 0700.
 Each client checks the daemon's protocol version. After an upgrade, an old
 daemon with no running sessions is replaced automatically. If it still has
 running sessions you get `PROTOCOL_MISMATCH` (exit 6); `agent-terminal stop`
-kills them and the next command starts a fresh daemon.
+kills them and the next command starts a fresh daemon. A 0.2 daemon (from
+before the version check) is never replaced automatically, even with no
+sessions: it reports `PROTOCOL_MISMATCH` until you run `agent-terminal stop`.
 
 ## Environment variables
 

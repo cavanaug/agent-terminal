@@ -33,7 +33,8 @@ the migration table below. The agent guide is now built into the binary:
 - **Runtime**: daemon instances (`--instance`), private runtime dir under
   `$XDG_RUNTIME_DIR`, race-free start-up, logs in `{runtime}/{instance}.log`,
   protocol version check (a still-running 0.2 daemon is reported as
-  `PROTOCOL_MISMATCH`, never killed: stop it with the old binary). Spawned programs inherit the caller's environment
+  `PROTOCOL_MISMATCH` and never stopped automatically, even when idle: run
+  `agent-terminal stop`). Spawned programs inherit the caller's environment
   and working directory (`--env`, `--clean-env`, `--cwd`).
 
 ### Breaking changes
@@ -92,5 +93,6 @@ the migration table below. The agent guide is now built into the binary:
 | JSON responses tagged `type: "session_created"`, `"screen_state"`, … | `--json` envelope `{"ok":true,"data":…}` |
 | most failures → exit 1 | exit codes 1–7 by category |
 
-After upgrading, run `agent-terminal stop` once if an old daemon is still
-running sessions (`PROTOCOL_MISMATCH`).
+After upgrading, run `agent-terminal stop` once if a 0.2 daemon is still
+running (`PROTOCOL_MISMATCH`, with or without sessions); it kills that
+daemon's sessions.
