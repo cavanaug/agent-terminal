@@ -71,8 +71,11 @@ fn usage_error(error: clap::Error, argv: &[String]) -> i32 {
         json: json_requested(argv),
         pretty: argv.iter().any(|a| a == "--pretty"),
     };
-    let api_error: Option<ApiError> = commands::spawn_missing_separator(argv)
-        .or_else(|| mode.json.then(|| commands::usage_error(&error)));
+    let missing_separator = (error.kind() == ErrorKind::UnknownArgument)
+        .then(|| commands::spawn_missing_separator(argv))
+        .flatten();
+    let api_error: Option<ApiError> =
+        missing_separator.or_else(|| mode.json.then(|| commands::usage_error(&error)));
     match api_error {
         Some(api_error) => {
             output::emit(&output::render_error(mode, &api_error));

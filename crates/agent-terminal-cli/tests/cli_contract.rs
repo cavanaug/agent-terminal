@@ -164,6 +164,12 @@ fn spawn_without_double_dash_errors_with_the_corrected_command() {
          hint: agent-terminal spawn --name x -- bash -c 'echo hi'\n"
     );
 
+    // A mistyped option gets clap's error, not the `--` hint.
+    let out = sb.run(&["spawn", "--nmae", "x", "bash"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stderr(&out).contains("needs '--'"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--nmae"), "{}", stderr(&out));
+
     let (env, code) = sb.envelope(&["spawn", "vim"]);
     assert_eq!(code, 2);
     assert_eq!(env["ok"], false);

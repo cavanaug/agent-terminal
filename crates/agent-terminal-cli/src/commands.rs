@@ -490,16 +490,20 @@ async fn wait_for_socket_removal(paths: &RuntimePaths) {
 
 /// Spawn options that take a value (`--name X` / `--name=X`).
 const SPAWN_VALUE_OPTIONS: [&str; 5] = ["--name", "--cwd", "--env", "--size", "--term"];
+/// Spawn flags without a value.
+const SPAWN_FLAGS: [&str; 1] = ["--clean-env"];
 /// Global options that take a value.
 const GLOBAL_VALUE_OPTIONS: [&str; 3] = ["-s", "--session", "--instance"];
+/// Global flags without a value.
+const GLOBAL_FLAGS: [&str; 2] = ["--json", "--pretty"];
 
 /// If `argv` is a `spawn` whose command was not preceded by `--`, the
 /// `INVALID_INPUT` error to show instead of clap's, with the corrected
 /// command line as the hint.
+///
+/// Only when every option before the first positional is a known option: a
+/// mistyped option (`spawn --nmae x bash`) is left to clap's own error.
 pub fn spawn_missing_separator(argv: &[String]) -> Option<ApiError> {
-    let takes_value = |arg: &str, spawn: bool| {
-        GLOBAL_VALUE_OPTIONS.contains(&arg) || (spawn && SPAWN_VALUE_OPTIONS.contains(&arg))
-    };
     let mut i = 1;
     let mut in_spawn = false;
     while i < argv.len() {
@@ -508,7 +512,20 @@ pub fn spawn_missing_separator(argv: &[String]) -> Option<ApiError> {
             return None;
         }
         if arg.starts_with('-') {
-            i += if takes_value(arg, in_spawn) { 2 } else { 1 };
+            let (name, inline_value) = match arg.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (arg, false),
+            };
+            let takes_value = GLOBAL_VALUE_OPTIONS.contains(&name)
+                || (in_spawn && SPAWN_VALUE_OPTIONS.contains(&name));
+            let is_flag = !inline_value
+                && (GLOBAL_FLAGS.contains(&name) || (in_spawn && SPAWN_FLAGS.contains(&name)));
+            i += match (takes_value, is_flag) {
+                (true, _) if inline_value => 1,
+                (true, _) => 2,
+                (false, true) => 1,
+                (false, false) => return None,
+            };
             continue;
         }
         if !in_spawn {
@@ -604,6 +621,10 @@ mod tests {
         assert!(spawn_missing_separator(&argv(&["spawn", "--name", "x"])).is_none());
         assert!(spawn_missing_separator(&argv(&["type", "spawn"])).is_none());
         assert!(spawn_missing_separator(&argv(&["-s", "spawn", "ls"])).is_none());
+        // A mistyped option is not a missing `--`.
+        assert!(spawn_missing_separator(&argv(&["spawn", "--nmae", "x", "bash"])).is_none());
+        assert!(spawn_missing_separator(&argv(&["--jsn", "spawn", "bash"])).is_none());
+        assert!(spawn_missing_separator(&argv(&["spawn", "--clean-env=1", "bash"])).is_none());
     }
 
     fn info(name: &str, status: SessionStatusKind, code: Option<i32>) -> SessionInfo {
