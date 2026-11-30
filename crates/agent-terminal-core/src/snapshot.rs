@@ -38,19 +38,15 @@
 //!
 //! # Change Detection
 //!
-//! The `content_hash` field provides efficient change detection. Agents can
-//! compare hashes across snapshots without parsing the full element list:
-//!
-//! ```ignore
-//! if new_snapshot.content_hash != old_snapshot.content_hash {
-//!     // Screen changed, re-analyze elements
-//! }
-//! ```
+//! [`screen_hash`] returns a canonical 16-hex-char hash over size, cursor and
+//! every cell's text and style; any visible change (including style-only
+//! changes and cursor moves) changes it.
 
 use serde::{Deserialize, Serialize};
 
+use crate::elements::grid::ScreenGrid;
+use crate::elements::style::Color;
 use crate::elements::Element;
-use crate::format::{ColorMapEntry, StyleMapEntry};
 
 /// Terminal dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,15 +61,6 @@ pub struct CursorState {
     pub row: u16,
     pub col: u16,
     pub visible: bool,
-}
-
-/// A single row of screen text (legacy `full` format).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextLine {
-    /// Row index (0-based).
-    pub r: u16,
-    /// Right-trimmed text content of this row.
-    pub t: String,
 }
 
 /// Style attributes for a span in the `json` format.
@@ -180,21 +167,12 @@ pub struct ScreenState {
     /// included (with empty `t`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<RowEntry>>,
-    /// Screen text as an array of rows (legacy `full` format).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<Vec<TextLine>>,
     /// Detected interactive UI elements.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<Element>>,
     /// Hash of screen content for change detection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<u64>,
-    /// Position-based style attribute map (legacy `full` format).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub style_map: Option<Vec<StyleMapEntry>>,
-    /// Position-based color attribute map (legacy `full` format).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_map: Option<Vec<ColorMapEntry>>,
 }
 
 impl ScreenState {
@@ -209,30 +187,96 @@ impl ScreenState {
                 visible: true,
             },
             rows: None,
-            text: None,
             elements: None,
             content_hash: None,
-            style_map: None,
-            color_map: None,
+        }
+    }
+}
+
+/// Incremental 64-bit FNV-1a hasher.
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x00000100000001B3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.write(&v.to_le_bytes());
+    }
+
+    fn write_color(&mut self, color: Color) {
+        match color {
+            Color::Default => self.write(&[0]),
+            Color::Indexed { index } => self.write(&[1, index]),
+            Color::Rgb { r, g, b } => self.write(&[2, r, g, b]),
         }
     }
 }
 
 /// Compute a content hash from screen text.
 ///
-/// Uses FNV-1a, a fast non-cryptographic hash suitable for change detection.
+/// Legacy text-only hash; superseded by [`screen_hash`], which also covers
+/// styles and the cursor.
 #[must_use]
 pub fn compute_content_hash(text: &str) -> u64 {
-    // FNV-1a parameters for 64-bit
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001B3;
+    let mut hasher = Fnv1a::new();
+    hasher.write(text.as_bytes());
+    hasher.0
+}
 
-    let mut hash = FNV_OFFSET;
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
+/// Canonical screen hash as a `u64` (see [`screen_hash`]).
+#[must_use]
+pub fn screen_hash_u64<G: ScreenGrid + ?Sized>(grid: &G, cursor: CursorState) -> u64 {
+    let mut h = Fnv1a::new();
+    h.write(b"at-screen-v1");
+    h.write_u16(grid.cols());
+    h.write_u16(grid.rows());
+    h.write_u16(cursor.row);
+    h.write_u16(cursor.col);
+    h.write(&[u8::from(cursor.visible)]);
+    for row in 0..grid.rows() {
+        for col in 0..grid.cols() {
+            let Some(cell) = grid.cell(row, col) else {
+                h.write(&[0xff]);
+                continue;
+            };
+            let text = cell.text.as_bytes();
+            h.write(&(text.len() as u32).to_le_bytes());
+            h.write(text);
+            let s = cell.style;
+            let flags = u8::from(s.bold)
+                | u8::from(s.italic) << 1
+                | u8::from(s.dim) << 2
+                | u8::from(s.underline) << 3
+                | u8::from(s.inverse) << 4;
+            h.write(&[flags]);
+            h.write_color(s.fg_color);
+            h.write_color(s.bg_color);
+        }
     }
-    hash
+    h.0
+}
+
+/// Canonical screen hash: 16 lowercase hex characters.
+///
+/// FNV-1a 64 over a canonical serialization of the grid size, the cursor
+/// (row, col, visible) and every cell's text, attributes and colours, in
+/// row-major order. Any visible change — including style-only changes and
+/// cursor moves — changes the hash; identical screens hash identically.
+#[must_use]
+pub fn screen_hash<G: ScreenGrid + ?Sized>(grid: &G, cursor: CursorState) -> String {
+    format!("{:016x}", screen_hash_u64(grid, cursor))
 }
 
 #[cfg(test)]
@@ -278,6 +322,66 @@ mod tests {
         assert_eq!(hash1, hash2);
         // Should differ from ASCII
         assert_ne!(hash1, compute_content_hash("ascii"));
+    }
+
+    // ========================================================================
+    // screen_hash tests
+    // ========================================================================
+
+    use crate::elements::grid::SimpleGrid;
+    use crate::elements::style::CellStyle;
+
+    fn cursor(row: u16, col: u16, visible: bool) -> CursorState {
+        CursorState { row, col, visible }
+    }
+
+    #[test]
+    fn screen_hash_is_16_lowercase_hex() {
+        let grid = SimpleGrid::from_text(&["hello"], 10);
+        let h = screen_hash(&grid, cursor(0, 0, true));
+        assert_eq!(h.len(), 16);
+        assert!(h
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn screen_hash_identical_screens_match() {
+        let a = SimpleGrid::from_text(&["hello", "world"], 10);
+        let b = SimpleGrid::from_text(&["hello", "world"], 10);
+        assert_eq!(
+            screen_hash(&a, cursor(1, 2, true)),
+            screen_hash(&b, cursor(1, 2, true))
+        );
+    }
+
+    #[test]
+    fn screen_hash_changes_on_style_only_change() {
+        let a = SimpleGrid::from_text(&["hello"], 10);
+        let mut b = a.clone();
+        b.style_range(0, 0, 5, CellStyle::new().with_bold(true));
+        assert_ne!(
+            screen_hash(&a, cursor(0, 0, true)),
+            screen_hash(&b, cursor(0, 0, true))
+        );
+    }
+
+    #[test]
+    fn screen_hash_changes_on_cursor_only_change() {
+        let grid = SimpleGrid::from_text(&["hello"], 10);
+        let base = screen_hash(&grid, cursor(0, 0, true));
+        assert_ne!(base, screen_hash(&grid, cursor(0, 1, true)));
+        assert_ne!(base, screen_hash(&grid, cursor(0, 0, false)));
+    }
+
+    #[test]
+    fn screen_hash_changes_on_size_change() {
+        let a = SimpleGrid::from_text(&["hello"], 10);
+        let b = SimpleGrid::from_text(&["hello"], 11);
+        assert_ne!(
+            screen_hash(&a, cursor(0, 0, true)),
+            screen_hash(&b, cursor(0, 0, true))
+        );
     }
 
     // ========================================================================

@@ -294,11 +294,8 @@ mod tests {
                     t: text.to_string(),
                     spans: vec![],
                 }]),
-                text: None,
                 elements: Some(vec![]),
                 content_hash,
-                style_map: None,
-                color_map: None,
             },
         }
     }

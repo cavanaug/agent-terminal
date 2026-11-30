@@ -103,12 +103,11 @@ fn convert_color(vt_color: vt100::Color) -> Color {
 }
 
 /// Convert vt100 cell to core ScreenCell.
+///
+/// Keeps the full grapheme (base character plus combining marks). The right
+/// half of a wide character becomes a continuation cell so renderers skip it
+/// instead of printing a space.
 fn convert_cell(vt_cell: &vt100::Cell) -> ScreenCell {
-    // Get the character from the cell contents
-    // vt100::Cell::contents() returns a String (may be empty for wide char continuations)
-    let contents = vt_cell.contents();
-    let ch = contents.chars().next().unwrap_or(' ');
-
     let style = CellStyle {
         bold: vt_cell.bold(),
         italic: vt_cell.italic(),
@@ -119,7 +118,15 @@ fn convert_cell(vt_cell: &vt100::Cell) -> ScreenCell {
         bg_color: convert_color(vt_cell.bgcolor()),
     };
 
-    ScreenCell::new(ch, style)
+    if vt_cell.is_wide_continuation() {
+        return ScreenCell::continuation(style);
+    }
+    let text = if vt_cell.has_contents() {
+        vt_cell.contents().to_string()
+    } else {
+        " ".to_string()
+    };
+    ScreenCell::new(text, style)
 }
 
 impl ScreenGrid for TerminalEmulator {
@@ -555,14 +562,33 @@ mod tests {
 
         // Check cells with content via ScreenGrid trait
         let cell_h = ScreenGrid::cell(&term, 0, 0).expect("Cell should exist");
-        assert_eq!(cell_h.ch, 'H');
+        assert_eq!(cell_h.text, "H");
 
         let cell_o = ScreenGrid::cell(&term, 0, 4).expect("Cell should exist");
-        assert_eq!(cell_o.ch, 'o');
+        assert_eq!(cell_o.text, "o");
 
         // Check empty cell
         let cell_empty = ScreenGrid::cell(&term, 0, 10).expect("Cell should exist");
-        assert_eq!(cell_empty.ch, ' ');
+        assert_eq!(cell_empty.text, " ");
+    }
+
+    #[test]
+    fn test_screen_grid_wide_and_combining_cells() {
+        let mut term = TerminalEmulator::new(TermSize { cols: 20, rows: 2 });
+        term.feed("日本e\u{301}".as_bytes());
+
+        assert_eq!(ScreenGrid::cell(&term, 0, 0).unwrap().text, "日");
+        assert!(ScreenGrid::cell(&term, 0, 1)
+            .unwrap()
+            .is_wide_continuation());
+        assert_eq!(ScreenGrid::cell(&term, 0, 2).unwrap().text, "本");
+        assert_eq!(ScreenGrid::cell(&term, 0, 4).unwrap().text, "e\u{301}");
+
+        let rows = agent_terminal_core::format::build_rows(
+            &term,
+            agent_terminal_core::format::RenderFeatures::text_only(),
+        );
+        assert_eq!(rows[0].t, "日本e\u{301}");
     }
 
     #[test]
