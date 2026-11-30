@@ -268,14 +268,16 @@ The daemon remembers the last snapshot it returned for each session (any
 format); a plain `diff` compares against it and then makes the current screen
 the new baseline. The first `diff` reports "no previous snapshot; baseline
 recorded". `--against` leaves the baseline alone. Text output is a unified
-diff over row text plus `# cursor 6,0 -> 7,2` and `# style changed rows: 3,4`
-lines.
+diff over row text (0-based row numbers) plus `# cursor 6,0 -> 7,2` and
+`# style changed rows: 3,4` lines; nothing when the screen is unchanged.
 
 ```
-@@ -1,1 +1,2 @@
+@@ -0,1 +0,3 @@
 -$
 +$ ls
 +Cargo.toml  README.md  crates
++$
+# cursor 0,2 -> 2,2
 ```
 
 ## batch
