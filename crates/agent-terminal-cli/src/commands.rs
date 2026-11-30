@@ -36,7 +36,7 @@ pub fn execute(cli: &Cli, paths: &RuntimePaths, mode: OutputMode) -> Result<Succ
             let mut script = Vec::new();
             clap_complete::generate(
                 args.shell,
-                &mut Cli::command(),
+                &mut completion_command(),
                 "agent-terminal",
                 &mut script,
             );
@@ -51,6 +51,17 @@ pub fn execute(cli: &Cli, paths: &RuntimePaths, mode: OutputMode) -> Result<Succ
         }
         _ => block_on(run_step(cli, &mut Connection::new(paths), mode))?,
     }
+}
+
+/// The CLI without hidden subcommands (some completion generators ignore
+/// `hide`).
+pub fn completion_command() -> clap::Command {
+    let full = Cli::command();
+    clap::Command::new("agent-terminal")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about(full.get_about().cloned().unwrap_or_default())
+        .args(full.get_arguments().cloned())
+        .subcommands(full.get_subcommands().filter(|s| !s.is_hide_set()).cloned())
 }
 
 /// The daemon connection commands run against: opened on first use and
@@ -752,6 +763,44 @@ mod tests {
             .chain(args.iter().copied())
             .map(String::from)
             .collect()
+    }
+
+    #[test]
+    fn completions_omit_hidden_commands() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+        ] {
+            let mut script = Vec::new();
+            clap_complete::generate(
+                shell,
+                &mut completion_command(),
+                "agent-terminal",
+                &mut script,
+            );
+            let script = String::from_utf8(script).unwrap();
+            for visible in ["spawn", "send", "batch", "skill", "instance"] {
+                assert!(script.contains(visible), "{shell}: {visible}");
+            }
+            for hidden in ["foreground", "list-sessions", "wait-for", "examples"] {
+                let words = script.split(|c: char| !(c.is_alphanumeric() || c == '-'));
+                assert!(
+                    !words.into_iter().any(|w| w == hidden),
+                    "{shell} completions mention {hidden}"
+                );
+            }
+            // "daemon" appears in help text; the subcommand must not.
+            for pattern in [
+                "(daemon)",
+                ",daemon)",
+                "-a \"daemon\"",
+                "subcommand daemon",
+                " daemon send",
+            ] {
+                assert!(!script.contains(pattern), "{shell}: {pattern}");
+            }
+        }
     }
 
     #[test]
