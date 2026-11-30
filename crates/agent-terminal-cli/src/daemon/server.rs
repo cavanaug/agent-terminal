@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
-use agent_terminal_core::format::{render_ansi_lines, RenderFeatures};
+use agent_terminal_core::format::{render_ansi, RenderFeatures, RenderOptions, SnapshotHeader};
 use agent_terminal_core::protocol::{
     Command, Request, Response, ResponseData, SnapshotFormat, PROTOCOL_VERSION,
 };
@@ -735,6 +735,7 @@ async fn handle_snapshot(
     } = request;
 
     let format = format.unwrap_or(SnapshotFormat::Ansi);
+    let header_session = session.clone().unwrap_or_else(|| "default".to_string());
     let service = SnapshotService::new(sessions);
     let captured = match service
         .capture(CaptureSnapshotRequest {
@@ -754,26 +755,22 @@ async fn handle_snapshot(
 
     match format {
         SnapshotFormat::Ansi => {
-            let snapshot = &captured.render_data;
-            let (cursor_row, cursor_col) = snapshot.cursor_pos;
-            let output = if let Some(ref clusters) = snapshot.clusters {
-                render_ansi_lines(
-                    clusters,
-                    cursor_row,
-                    cursor_col,
-                    snapshot.size.rows,
-                    snapshot.size.cols,
-                    render_features,
-                )
-            } else {
-                format_text_snapshot(
-                    &snapshot.text,
-                    cursor_row,
-                    cursor_col,
-                    snapshot.size,
-                    &snapshot.term,
-                )
+            let state = &captured.screen_state;
+            // TODO(v1-integration): use screen_hash + real status
+            let header = SnapshotHeader {
+                session: header_session,
+                size: state.size,
+                cursor: state.cursor,
+                hash: format!("{:016x}", state.content_hash.unwrap_or_default()),
+                status: "running".to_string(),
             };
+            let output = render_ansi(
+                captured.render_data.clusters.as_deref().unwrap_or_default(),
+                state.size.rows,
+                Some(&header),
+                RenderOptions::default(),
+                render_features,
+            );
             Response::success(
                 request_id,
                 ResponseData::Snapshot {
@@ -843,71 +840,6 @@ async fn handle_diff_snapshot(
         }
         Err(error) => Response::error(request_id, error),
     }
-}
-
-/// Format a plain text snapshot with cursor position indicator.
-fn format_text_snapshot(
-    text: &str,
-    cursor_row: u16,
-    cursor_col: u16,
-    size: crate::daemon::pty::TermSize,
-    term: &str,
-) -> String {
-    let mut output = String::new();
-
-    // Header with size, term, and cursor info
-    output.push_str(&format!(
-        "--- Terminal {}x{} {} | Cursor: ({}, {}) ---\n",
-        size.cols, size.rows, term, cursor_row, cursor_col
-    ));
-
-    // Screen content
-    for (row_idx, line) in text.lines().enumerate() {
-        if row_idx == cursor_row as usize {
-            // Mark cursor position in this line using char_indices to avoid Vec<char> allocation
-            let col = cursor_col as usize;
-
-            // Find byte offset of the col-th character
-            let mut char_iter = line.char_indices();
-            let cursor_info = char_iter.nth(col);
-
-            if let Some((byte_offset, cursor_char)) = cursor_info {
-                // Insert cursor marker using string slices (no allocation)
-                let before = &line[..byte_offset];
-                let after_offset = byte_offset + cursor_char.len_utf8();
-                let after = &line[after_offset..];
-                output.push_str(before);
-                output.push('[');
-                output.push(cursor_char);
-                output.push(']');
-                output.push_str(after);
-                output.push('\n');
-            } else {
-                // Cursor is at or past end of line
-                output.push_str(line);
-                let char_count = line.chars().count();
-                if col > char_count {
-                    output.push_str(&" ".repeat(col - char_count));
-                }
-                output.push_str("[_]\n");
-            }
-        } else {
-            output.push_str(line);
-            output.push('\n');
-        }
-    }
-
-    // If cursor is on a row beyond the text content
-    let text_rows = text.lines().count();
-    if cursor_row as usize >= text_rows {
-        for _ in text_rows..cursor_row as usize {
-            output.push('\n');
-        }
-        output.push_str(&" ".repeat(cursor_col as usize));
-        output.push_str("[_]\n");
-    }
-
-    output
 }
 
 /// Handle list-sessions command.

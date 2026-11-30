@@ -111,7 +111,7 @@ where
 
         let render_features = request.render_features;
         let format = request.format;
-        let final_options = final_snapshot_options(format, render_features);
+        let final_options = final_snapshot_options(format);
         let render_data = self
             .sessions
             .get_snapshot_data_with_options(&session_id, final_options, render_features)
@@ -328,9 +328,6 @@ where
             rows: snapshot.rows.clone(),
             elements: snapshot.elements.clone(),
             content_hash: snapshot.content_hash,
-            text: None,
-            style_map: None,
-            color_map: None,
         }
     }
 
@@ -401,16 +398,12 @@ pub enum SnapshotDiffOutcome {
     NoBaseline(NoBaselineResult),
 }
 
-fn final_snapshot_options(
-    format: SnapshotFormat,
-    render_features: RenderFeatures,
-) -> SnapshotOptions {
+fn final_snapshot_options(format: SnapshotFormat) -> SnapshotOptions {
     SnapshotOptions {
         with_elements: matches!(format, SnapshotFormat::Json),
         with_content_hash: true,
         with_rows: matches!(format, SnapshotFormat::Json),
-        with_clusters: matches!(format, SnapshotFormat::Ansi)
-            && (render_features.style || render_features.color),
+        with_clusters: matches!(format, SnapshotFormat::Ansi),
     }
 }
 

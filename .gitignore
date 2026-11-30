@@ -22,8 +22,10 @@ target/
 AGENTS.md
 **/AGENTS.md
 
-# Internal docs (not for public repo)
-docs/
+# Internal docs (not for public repo); ADRs and design specs are public
+docs/*
+!docs/adr/
+!docs/superpowers/
 TODO*.md
 
 # Examples (local dev only)
@@ -32,6 +34,9 @@ examples/
 # npm - binaries are downloaded during release
 npm/bin/agent-terminal-*
 npm/node_modules/
+
+# Worktrees
+.worktrees/
 
 # ── GSD baseline (auto-generated) ──
 .gsd
@@ -55,11 +60,7 @@ vendor/
 coverage/
 .cache/
 tmp/
-
-# ── GSD baseline (auto-generated) ──
 .mcp.json
-
-# ── GSD baseline (auto-generated) ──
 nul
 nul.*
 con
