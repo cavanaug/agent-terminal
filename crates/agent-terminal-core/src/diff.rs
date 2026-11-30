@@ -232,11 +232,8 @@ mod tests {
                     })
                     .collect(),
             ),
-            text: None,
             elements: Some(elements),
             content_hash,
-            style_map: None,
-            color_map: None,
         }
     }
 

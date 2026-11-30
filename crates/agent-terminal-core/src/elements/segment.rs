@@ -1,39 +1,49 @@
 //! Segmentation: grouping adjacent cells by visual style.
 //!
 //! Scans the terminal grid row by row, grouping adjacent cells with identical
-//! visual styles into clusters for classification.
+//! visual styles into clusters. This is the single segmenter used by both the
+//! renderers and element detection.
 
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 
 use crate::elements::grid::ScreenGrid;
 use crate::elements::style::CellStyle;
 
+/// Display width of `text` in terminal columns.
+///
+/// Sums per-character widths the way a terminal emulator places them
+/// (zero-width/combining characters add nothing, East Asian wide characters
+/// add two), so offsets computed here line up with grid columns.
+#[must_use]
+pub fn display_width(text: &str) -> u16 {
+    let width: usize = text.chars().map(|c| c.width().unwrap_or(0)).sum();
+    width.min(u16::MAX as usize) as u16
+}
+
 /// A cluster of adjacent cells with identical visual style.
 ///
 /// Clusters are the intermediate representation between raw cells and
-/// classified elements. Each cluster spans a contiguous horizontal region
-/// of a single row.
+/// classified elements or rendered rows. Each cluster spans a contiguous
+/// horizontal region of a single row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cluster {
     /// Row index (0-based, from top).
     pub row: u16,
     /// Column index (0-based, from left).
     pub col: u16,
-    /// Width in terminal cells.
+    /// Width in terminal cells (display columns).
     pub width: u16,
-    /// Text content of the cluster.
+    /// Text content of the cluster (wide-character continuations omitted).
     pub text: String,
     /// Visual style shared by all cells in this cluster.
     pub style: CellStyle,
 }
 
 impl Cluster {
-    /// Create a new cluster.
+    /// Create a new cluster; `width` is the display width of `text`.
     #[must_use]
     pub fn new(row: u16, col: u16, text: String, style: CellStyle) -> Self {
-        // Use unicode-width for proper terminal column alignment.
-        // CJK characters are width 2, zero-width chars are width 0.
-        let width = text.width().min(u16::MAX as usize) as u16;
+        let width = display_width(&text);
         Self {
             row,
             col,
@@ -51,82 +61,56 @@ impl Cluster {
 }
 
 /// Segment a single row into clusters.
-fn segment_row<G: ScreenGrid>(grid: &G, row: u16) -> Vec<Cluster> {
+///
+/// Wide-character continuation cells are skipped (they extend the cluster of
+/// the character they belong to), so cluster `col`/`width` are grid columns.
+fn segment_row<G: ScreenGrid + ?Sized>(grid: &G, row: u16) -> Vec<Cluster> {
     let mut clusters = Vec::new();
-
-    if row >= grid.rows() {
-        return clusters;
-    }
-
-    let mut current_text = String::new();
-    let mut current_style: Option<CellStyle> = None;
-    let mut start_col: u16 = 0;
+    let mut current: Option<Cluster> = None;
 
     for col in 0..grid.cols() {
         let Some(cell) = grid.cell(row, col) else {
             continue;
         };
 
-        match current_style {
-            Some(ref style) if *style == cell.style => {
-                // Same style, extend current cluster
-                current_text.push(cell.ch);
+        if cell.is_wide_continuation() {
+            if let Some(cluster) = current.as_mut() {
+                cluster.width = col + 1 - cluster.col;
+            }
+            continue;
+        }
+
+        match current.as_mut() {
+            Some(cluster) if cluster.style == cell.style => {
+                cluster.text.push_str(&cell.text);
+                cluster.width = col + 1 - cluster.col;
             }
             _ => {
-                // Style changed or first cell, finalize previous cluster
-                if let Some(style) = current_style.take() {
-                    if !current_text.is_empty() {
-                        clusters.push(Cluster::new(
-                            row,
-                            start_col,
-                            std::mem::take(&mut current_text),
-                            style,
-                        ));
-                    }
-                }
-                // Start new cluster
-                start_col = col;
-                current_style = Some(cell.style);
-                current_text.push(cell.ch);
+                clusters.extend(current.take());
+                current = Some(Cluster {
+                    row,
+                    col,
+                    width: 1,
+                    text: cell.text,
+                    style: cell.style,
+                });
             }
         }
     }
 
-    // Don't forget the last cluster
-    if let Some(style) = current_style {
-        if !current_text.is_empty() {
-            clusters.push(Cluster::new(row, start_col, current_text, style));
-        }
-    }
-
+    clusters.extend(current);
     clusters
 }
 
-/// Segment an entire grid into clusters.
-fn segment_grid<G: ScreenGrid>(grid: &G) -> Vec<Cluster> {
-    let mut clusters = Vec::new();
-
-    for row in 0..grid.rows() {
-        clusters.extend(segment_row(grid, row));
-    }
-
-    clusters
-}
-
-/// Filter out whitespace-only clusters.
-fn filter_whitespace(clusters: Vec<Cluster>) -> Vec<Cluster> {
-    clusters
-        .into_iter()
-        .filter(|c| !c.is_whitespace_only())
-        .collect()
-}
-
-/// Segment a grid and filter whitespace in one step.
+/// Segment an entire grid into clusters, including whitespace-only clusters.
 ///
-/// Convenience function that combines `segment_grid` and `filter_whitespace`.
+/// Clusters are returned in reading order (row, then col) and tile every
+/// row completely.
 #[must_use]
-pub fn segment<G: ScreenGrid>(grid: &G) -> Vec<Cluster> {
-    filter_whitespace(segment_grid(grid))
+pub fn segment_grid<G: ScreenGrid + ?Sized>(grid: &G) -> Vec<Cluster> {
+    (0..grid.rows())
+        .flat_map(|row| segment_row(grid, row))
+        .collect()
 }
 
 #[cfg(test)]
@@ -172,7 +156,10 @@ mod tests {
         grid.style_range(0, 0, 4, inverse);
         grid.style_range(0, 9, 17, inverse);
 
-        let clusters = segment(&grid);
+        let clusters: Vec<Cluster> = segment_grid(&grid)
+            .into_iter()
+            .filter(|c| !c.is_whitespace_only())
+            .collect();
 
         assert!(clusters.iter().all(|c| !c.is_whitespace_only()));
         let texts: Vec<&str> = clusters.iter().map(|c| c.text.as_str()).collect();
@@ -204,5 +191,33 @@ mod tests {
         let cluster = Cluster::new(0, 0, "Hi你好".to_string(), CellStyle::default());
         // H=1 + i=1 + 你=2 + 好=2 = 6
         assert_eq!(cluster.width, 6);
+    }
+
+    #[test]
+    fn segment_wide_chars_skip_continuations() {
+        let mut grid = SimpleGrid::from_text(&["日本 [OK]"], 12);
+        grid.style_range(0, 0, 4, CellStyle::new().with_bold(true));
+        let clusters = segment_grid(&grid);
+        assert_eq!(clusters[0].text, "日本");
+        assert_eq!(clusters[0].col, 0);
+        assert_eq!(clusters[0].width, 4);
+        assert_eq!(clusters[1].text, " [OK]   ");
+        assert_eq!(clusters[1].col, 4);
+        assert_eq!(clusters[1].width, 8);
+    }
+
+    #[test]
+    fn segment_keeps_combining_marks() {
+        let grid = SimpleGrid::from_text(&["e\u{301}z"], 3);
+        let clusters = segment_grid(&grid);
+        assert_eq!(clusters[0].text, "e\u{301}z ");
+        assert_eq!(clusters[0].width, 3);
+    }
+
+    #[test]
+    fn display_width_sums_char_widths() {
+        assert_eq!(display_width("日本"), 4);
+        assert_eq!(display_width("e\u{301}"), 1);
+        assert_eq!(display_width("abc"), 3);
     }
 }

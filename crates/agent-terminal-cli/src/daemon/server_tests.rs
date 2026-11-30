@@ -800,11 +800,8 @@ async fn diff_snapshot_file_to_file_mode_does_not_require_live_session() {
                 t: "before".to_string(),
                 spans: vec![],
             }]),
-            text: None,
             elements: Some(vec![]),
             content_hash: Some(1),
-            style_map: None,
-            color_map: None,
         },
     };
     let after_record = SavedSnapshotRecord {
@@ -828,11 +825,8 @@ async fn diff_snapshot_file_to_file_mode_does_not_require_live_session() {
                 t: "after".to_string(),
                 spans: vec![],
             }]),
-            text: None,
             elements: Some(vec![]),
             content_hash: Some(2),
-            style_map: None,
-            color_map: None,
         },
     };
 
@@ -999,11 +993,11 @@ async fn test_spawn_and_snapshot() {
         );
         // Verify header format
         assert!(
-            content.contains("Terminal 80x24"),
+            content.starts_with("# session=") && content.contains(" size=80x24 "),
             "Snapshot should have terminal size header"
         );
         assert!(
-            content.contains("Cursor:"),
+            content.contains(" cursor="),
             "Snapshot should show cursor position"
         );
     } else {

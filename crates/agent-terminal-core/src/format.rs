@@ -1,23 +1,23 @@
-//! Format module for styled snapshot output.
+//! Snapshot renderers.
 //!
-//! Provides `RenderFeatures` for controlling what data is included in snapshots,
-//! and functions to build `rows` (json format) or legacy `style_map`/`color_map`
-//! from segmented grid data.
+//! - [`build_rows`]: structured rows for the `json` format (and the input to
+//!   [`render_text`]).
+//! - [`render_text`]: the `text` format (header line, trimmed rows, optional
+//!   line numbers, `--rows` filtering).
+//! - [`render_ansi`]: the `ansi` format (same header, SGR-minimized rows).
 //!
-//! # Design
-//!
-//! `CellStyle` has verbose `derive(Serialize)` used for Element protocol serialization.
-//! This module provides separate compact serialization with short keys (b/i/d/u/v/fg/bg)
-//! for token-efficient styled snapshot output.
+//! No renderer inserts an in-band cursor marker; the cursor is reported in
+//! the header ([`SnapshotHeader`]) and JSON.
+
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use unicode_width::UnicodeWidthChar;
 
 use crate::elements::grid::ScreenGrid;
 use crate::elements::segment::Cluster;
 use crate::elements::style::{CellStyle, Color};
-use crate::snapshot::{RowEntry, SpanEntry, SpanStyle};
+use crate::snapshot::{CursorState, RowEntry, SpanEntry, SpanStyle, TerminalSize};
 
 /// Feature flags controlling which style data is included in snapshots.
 ///
@@ -144,124 +144,10 @@ impl RenderFeatures {
     }
 }
 
-// ── Legacy RenderMode (kept for internal compatibility during transition) ──
+// ── Colours ───────────────────────────────────────────────────────────────────
 
-/// Legacy render mode retained for internal compatibility helpers.
-///
-/// New code should use `RenderFeatures`. This enum maps 1:1:
-/// - `Basic`  → `RenderFeatures { text: true, style: false, color: false }`
-/// - `Styled` → `RenderFeatures { text: true, style: true,  color: false }`
-/// - `Color`  → `RenderFeatures { text: true, style: true,  color: true  }`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RenderMode {
-    /// No style data — text only.
-    Basic,
-    /// Text attributes (bold, italic, dim, underline, inverse) via style_map.
-    Styled,
-    /// Full style + color data via style_map + color_map.
-    #[default]
-    Color,
-}
-
-impl RenderMode {
-    #[must_use]
-    pub fn allows_style(&self) -> bool {
-        matches!(self, RenderMode::Styled | RenderMode::Color)
-    }
-
-    #[must_use]
-    pub fn allows_color(&self) -> bool {
-        matches!(self, RenderMode::Color)
-    }
-}
-
-impl From<RenderFeatures> for RenderMode {
-    fn from(f: RenderFeatures) -> Self {
-        match (f.style, f.color) {
-            (false, false) => RenderMode::Basic,
-            (true, false) => RenderMode::Styled,
-            (_, true) => RenderMode::Color,
-        }
-    }
-}
-
-impl From<RenderMode> for RenderFeatures {
-    fn from(m: RenderMode) -> Self {
-        match m {
-            RenderMode::Basic => RenderFeatures::text_only(),
-            RenderMode::Styled => RenderFeatures::text_and_style(),
-            RenderMode::Color => RenderFeatures::full(),
-        }
-    }
-}
-
-// ── Legacy map entry structs (kept for existing `full` format) ────────────────
-
-/// A position-based style entry for the legacy style_map.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StyleMapEntry {
-    pub r: u16,
-    pub c: u16,
-    pub l: u16,
-    pub s: Value,
-}
-
-/// A position-based color entry for the legacy color_map.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ColorMapEntry {
-    pub r: u16,
-    pub c: u16,
-    pub l: u16,
-    pub s: Value,
-}
-
-// ── Compact style/color helpers ───────────────────────────────────────────────
-
-/// Produce a compact style object with short keys for text attributes.
-#[must_use]
-pub fn compact_style(style: &CellStyle) -> Value {
-    let mut map = serde_json::Map::new();
-    if style.bold {
-        map.insert("b".into(), Value::Bool(true));
-    }
-    if style.italic {
-        map.insert("i".into(), Value::Bool(true));
-    }
-    if style.dim {
-        map.insert("d".into(), Value::Bool(true));
-    }
-    if style.underline {
-        map.insert("u".into(), Value::Bool(true));
-    }
-    if style.inverse {
-        map.insert("v".into(), Value::Bool(true));
-    }
-    Value::Object(map)
-}
-
-/// Produce a compact color object with short keys for color attributes.
-#[must_use]
-pub fn compact_color(style: &CellStyle) -> Value {
-    let mut map = serde_json::Map::new();
-    if style.fg_color != Color::Default {
-        map.insert("fg".into(), serialize_color(&style.fg_color));
-    }
-    if style.bg_color != Color::Default {
-        map.insert("bg".into(), serialize_color(&style.bg_color));
-    }
-    Value::Object(map)
-}
-
-fn serialize_color(color: &Color) -> Value {
-    match color {
-        Color::Default => Value::Null,
-        Color::Indexed { index } => Value::Number((*index).into()),
-        Color::Rgb { r, g, b } => Value::String(format!("#{r:02x}{g:02x}{b:02x}")),
-    }
-}
-
-fn serialize_color_to_span(color: &Color) -> Option<Value> {
+/// JSON form of a colour for `rows[].spans[].s.fg/bg`: index or `"#rrggbb"`.
+fn color_to_json(color: &Color) -> Option<Value> {
     match color {
         Color::Default => None,
         Color::Indexed { index } => Some(Value::Number((*index).into())),
@@ -279,65 +165,39 @@ fn has_color_attrs(style: &CellStyle) -> bool {
     style.fg_color != Color::Default || style.bg_color != Color::Default
 }
 
-// ── Grid segmentation ─────────────────────────────────────────────────────────
-
-/// Segment a grid into clusters (all clusters, including whitespace-only).
-#[must_use]
-pub fn segment_grid<G: ScreenGrid>(grid: &G) -> Vec<Cluster> {
-    let mut clusters = Vec::new();
-    for row in 0..grid.rows() {
-        let mut current_text = String::new();
-        let mut current_style: Option<CellStyle> = None;
-        let mut start_col: u16 = 0;
-
-        for col in 0..grid.cols() {
-            let Some(cell) = grid.cell(row, col) else {
-                continue;
-            };
-            match current_style {
-                Some(ref style) if *style == cell.style => {
-                    current_text.push(cell.ch);
-                }
-                _ => {
-                    if let Some(style) = current_style.take() {
-                        if !current_text.is_empty() {
-                            clusters.push(Cluster::new(
-                                row,
-                                start_col,
-                                std::mem::take(&mut current_text),
-                                style,
-                            ));
-                        }
-                    }
-                    start_col = col;
-                    current_style = Some(cell.style);
-                    current_text.push(cell.ch);
-                }
-            }
-        }
-        if let Some(style) = current_style {
-            if !current_text.is_empty() {
-                clusters.push(Cluster::new(row, start_col, current_text, style));
-            }
-        }
+/// Drop the parts of `style` that `features` excludes.
+fn mask_style(style: &CellStyle, features: RenderFeatures) -> CellStyle {
+    let mut masked = *style;
+    if !features.style {
+        masked.bold = false;
+        masked.italic = false;
+        masked.dim = false;
+        masked.underline = false;
+        masked.inverse = false;
     }
-    clusters
+    if !features.color {
+        masked.fg_color = Color::Default;
+        masked.bg_color = Color::Default;
+    }
+    masked
 }
 
-// ── New json-format builder ───────────────────────────────────────────────────
+// ── Grid segmentation ─────────────────────────────────────────────────────────
+
+/// Re-export of the single segmenter (all clusters, including whitespace).
+pub use crate::elements::segment::segment_grid;
+
+// ── json-format rows ──────────────────────────────────────────────────────────
 
 /// Build a `rows` array for the `json` output format.
 ///
-/// Each `RowEntry` contains the row index, trimmed plain text, and any style
-/// spans (governed by `features`). Rows with no content are still included
-/// (with empty `t`). Rows with no spans have `spans` omitted in serialization.
-///
-/// This is the primary output function for LLM/agent consumers.
+/// Each `RowEntry` contains the row index, right-trimmed plain text, and any
+/// style spans (governed by `features`). Span `c`/`l` are display columns.
+/// Every grid row is included (blank rows with empty `t`); use
+/// [`filter_rows`] to drop blank rows or apply a `--rows` range.
 #[must_use]
-pub fn build_rows<G: ScreenGrid>(grid: &G, features: RenderFeatures) -> Vec<RowEntry> {
-    let clusters = segment_grid(grid);
-    let total_rows = grid.rows();
-    let mut rows: Vec<RowEntry> = (0..total_rows)
+pub fn build_rows<G: ScreenGrid + ?Sized>(grid: &G, features: RenderFeatures) -> Vec<RowEntry> {
+    let mut rows: Vec<RowEntry> = (0..grid.rows())
         .map(|r| RowEntry {
             r,
             t: String::new(),
@@ -345,252 +205,389 @@ pub fn build_rows<G: ScreenGrid>(grid: &G, features: RenderFeatures) -> Vec<RowE
         })
         .collect();
 
-    // Populate text from clusters
-    for cluster in &clusters {
+    for cluster in segment_grid(grid) {
         let row = &mut rows[cluster.row as usize];
         row.t.push_str(&cluster.text);
-    }
 
-    // Right-trim text
-    for row in &mut rows {
-        let trimmed = row.t.trim_end().to_string();
-        row.t = trimmed;
-    }
-
-    // Populate spans from clusters
-    if features.style || features.color {
-        for cluster in &clusters {
-            let needs_span = (features.style && has_style_attrs(&cluster.style))
-                || (features.color && has_color_attrs(&cluster.style));
-            if !needs_span {
-                continue;
-            }
-
-            let span_style = SpanStyle {
-                fg: if features.color {
-                    serialize_color_to_span(&cluster.style.fg_color)
-                } else {
-                    None
-                },
-                bg: if features.color {
-                    serialize_color_to_span(&cluster.style.bg_color)
-                } else {
-                    None
-                },
-                b: if features.style && cluster.style.bold {
-                    Some(true)
-                } else {
-                    None
-                },
-                i: if features.style && cluster.style.italic {
-                    Some(true)
-                } else {
-                    None
-                },
-                d: if features.style && cluster.style.dim {
-                    Some(true)
-                } else {
-                    None
-                },
-                u: if features.style && cluster.style.underline {
-                    Some(true)
-                } else {
-                    None
-                },
-                v: if features.style && cluster.style.inverse {
-                    Some(true)
-                } else {
-                    None
-                },
-            };
-
-            if !span_style.is_empty() {
-                rows[cluster.row as usize].spans.push(SpanEntry {
-                    c: cluster.col,
-                    l: cluster.width,
-                    s: span_style,
-                });
-            }
+        let needs_span = (features.style && has_style_attrs(&cluster.style))
+            || (features.color && has_color_attrs(&cluster.style));
+        if !needs_span {
+            continue;
         }
+        let style = mask_style(&cluster.style, features);
+        let flag = |on: bool| on.then_some(true);
+        let span_style = SpanStyle {
+            fg: color_to_json(&style.fg_color),
+            bg: color_to_json(&style.bg_color),
+            b: flag(style.bold),
+            i: flag(style.italic),
+            d: flag(style.dim),
+            u: flag(style.underline),
+            v: flag(style.inverse),
+        };
+        if !span_style.is_empty() {
+            row.spans.push(SpanEntry {
+                c: cluster.col,
+                l: cluster.width,
+                s: span_style,
+            });
+        }
+    }
+
+    for row in &mut rows {
+        let trimmed_len = row.t.trim_end().len();
+        row.t.truncate(trimmed_len);
     }
 
     rows
 }
 
-// ── Legacy map builders ───────────────────────────────────────────────────────
-
-/// Build a style_map from a grid (legacy `full` format).
+/// Select rows for output: apply an optional `--rows` range and optionally
+/// drop blank rows (empty text and no spans).
 #[must_use]
-pub fn build_style_map<G: ScreenGrid>(grid: &G) -> Vec<StyleMapEntry> {
-    let clusters = segment_grid(grid);
-    clusters
-        .iter()
-        .filter(|c| has_style_attrs(&c.style))
-        .map(|c| StyleMapEntry {
-            r: c.row,
-            c: c.col,
-            l: c.width,
-            s: compact_style(&c.style),
-        })
+pub fn filter_rows(
+    rows: Vec<RowEntry>,
+    range: Option<RowRange>,
+    total_rows: u16,
+    omit_blank: bool,
+) -> Vec<RowEntry> {
+    let range = range.map_or(0..total_rows, |r| r.resolve(total_rows));
+    rows.into_iter()
+        .filter(|row| range.contains(&row.r))
+        .filter(|row| !omit_blank || !row.t.is_empty() || !row.spans.is_empty())
         .collect()
 }
 
-/// Build a color_map from a grid (legacy `full` format).
+// ── Row ranges (`--rows A:B`) ─────────────────────────────────────────────────
+
+/// A Python-style half-open row slice `A:B` (negatives count from the end).
+///
+/// Accepted forms: `A:B`, `A:`, `:B`, `:`, and a single index `N` (meaning
+/// `N:N+1`; `-1` is the last row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RowRange {
+    /// Inclusive start (None = 0).
+    pub start: Option<i32>,
+    /// Exclusive end (None = number of rows).
+    pub end: Option<i32>,
+}
+
+impl RowRange {
+    /// Parse `A:B`, `A:`, `:B`, `:` or `N`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let parse_bound = |part: &str| -> Result<Option<i32>, String> {
+            let part = part.trim();
+            if part.is_empty() {
+                Ok(None)
+            } else {
+                part.parse::<i32>().map(Some).map_err(|_| {
+                    format!("invalid row range '{s}' (expected A:B, e.g. 0:10 or -5:)")
+                })
+            }
+        };
+        match s.split_once(':') {
+            Some((a, b)) => Ok(Self {
+                start: parse_bound(a)?,
+                end: parse_bound(b)?,
+            }),
+            None => {
+                let n = parse_bound(s)?.ok_or_else(|| {
+                    format!("invalid row range '{s}' (expected A:B, e.g. 0:10 or -5:)")
+                })?;
+                Ok(Self {
+                    start: Some(n),
+                    end: if n == -1 { None } else { Some(n + 1) },
+                })
+            }
+        }
+    }
+
+    /// Resolve against `total` rows to a clamped half-open range.
+    #[must_use]
+    pub fn resolve(&self, total: u16) -> Range<u16> {
+        let total_i = i64::from(total);
+        let clamp = |v: i32| -> u16 {
+            let v = i64::from(v);
+            let v = if v < 0 { total_i + v } else { v };
+            v.clamp(0, total_i) as u16
+        };
+        let start = self.start.map_or(0, clamp);
+        let end = self.end.map_or(total, clamp);
+        start..end.max(start)
+    }
+}
+
+// ── Header ────────────────────────────────────────────────────────────────────
+
+/// Data for the snapshot header line shared by the `text` and `ansi` formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    /// Session name.
+    pub session: String,
+    /// Terminal size.
+    pub size: TerminalSize,
+    /// Cursor position and visibility.
+    pub cursor: CursorState,
+    /// Screen hash (16 lowercase hex chars, see `snapshot::screen_hash`).
+    pub hash: String,
+    /// Session status: `running` or `exited(CODE)`.
+    pub status: String,
+}
+
+impl SnapshotHeader {
+    /// Render the header line (no trailing newline):
+    /// `# session=NAME size=80x24 cursor=6,0 visible hash=… status=running`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "# session={} size={}x{} cursor={},{} {} hash={} status={}",
+            self.session,
+            self.size.cols,
+            self.size.rows,
+            self.cursor.row,
+            self.cursor.col,
+            if self.cursor.visible {
+                "visible"
+            } else {
+                "hidden"
+            },
+            self.hash,
+            self.status
+        )
+    }
+}
+
+/// Options shared by the `text` and `ansi` renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderOptions {
+    /// Prefix each row with its index: `{r:>2}│` (`-n`).
+    pub line_numbers: bool,
+    /// Only render rows in this range (`--rows A:B`).
+    pub rows: Option<RowRange>,
+}
+
+/// Assemble header + rows: trailing blank rows are dropped, optional line numbers.
+fn assemble(
+    lines: Vec<(u16, String)>,
+    header: Option<&SnapshotHeader>,
+    opts: RenderOptions,
+) -> String {
+    let mut lines = lines;
+    while lines.last().is_some_and(|(_, line)| line.is_empty()) {
+        lines.pop();
+    }
+
+    let mut out = String::new();
+    if let Some(header) = header {
+        out.push_str(&header.line());
+        out.push('\n');
+    }
+    for (r, line) in lines {
+        if opts.line_numbers {
+            out.push_str(&format!("{r:>2}│"));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+// ── Text rendering ────────────────────────────────────────────────────────────
+
+/// Render the `text` format from structured rows.
+///
+/// Rows missing from `rows` are blank. Each line is right-trimmed, trailing
+/// blank rows are dropped, and there is no in-band cursor marker (the cursor
+/// is reported in the header).
 #[must_use]
-pub fn build_color_map<G: ScreenGrid>(grid: &G) -> Vec<ColorMapEntry> {
-    let clusters = segment_grid(grid);
-    clusters
-        .iter()
-        .filter(|c| has_color_attrs(&c.style))
-        .map(|c| ColorMapEntry {
-            r: c.row,
-            c: c.col,
-            l: c.width,
-            s: compact_color(&c.style),
-        })
-        .collect()
+pub fn render_text(
+    rows: &[RowEntry],
+    total_rows: u16,
+    header: Option<&SnapshotHeader>,
+    opts: RenderOptions,
+) -> String {
+    let mut texts: Vec<&str> = vec![""; total_rows as usize];
+    for row in rows {
+        if let Some(slot) = texts.get_mut(row.r as usize) {
+            *slot = row.t.trim_end();
+        }
+    }
+    let range = opts.rows.map_or(0..total_rows, |r| r.resolve(total_rows));
+    let lines = range.map(|r| (r, texts[r as usize].to_string())).collect();
+    assemble(lines, header, opts)
 }
 
 // ── ANSI rendering ────────────────────────────────────────────────────────────
 
+fn fg_code(color: Color) -> String {
+    match color {
+        Color::Default => "39".into(),
+        Color::Indexed { index } if index < 8 => format!("{}", 30 + index),
+        Color::Indexed { index } if index < 16 => format!("{}", 90 + index - 8),
+        Color::Indexed { index } => format!("38;5;{index}"),
+        Color::Rgb { r, g, b } => format!("38;2;{r};{g};{b}"),
+    }
+}
+
+fn bg_code(color: Color) -> String {
+    match color {
+        Color::Default => "49".into(),
+        Color::Indexed { index } if index < 8 => format!("{}", 40 + index),
+        Color::Indexed { index } if index < 16 => format!("{}", 100 + index - 8),
+        Color::Indexed { index } => format!("48;5;{index}"),
+        Color::Rgb { r, g, b } => format!("48;2;{r};{g};{b}"),
+    }
+}
+
+/// SGR parameters that set `style` starting from the default pen.
+fn style_codes(style: &CellStyle) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    for (on, code) in [
+        (style.bold, "1"),
+        (style.dim, "2"),
+        (style.italic, "3"),
+        (style.underline, "4"),
+        (style.inverse, "7"),
+    ] {
+        if on {
+            codes.push(code.into());
+        }
+    }
+    if style.fg_color != Color::Default {
+        codes.push(fg_code(style.fg_color));
+    }
+    if style.bg_color != Color::Default {
+        codes.push(bg_code(style.bg_color));
+    }
+    codes
+}
+
+fn sgr(codes: &[String]) -> String {
+    format!("\x1b[{}m", codes.join(";"))
+}
+
 /// Convert a `CellStyle` to an ANSI SGR escape sequence, respecting `RenderFeatures`.
+///
+/// Returns an empty string for the default style.
 #[must_use]
 pub fn style_to_sgr(style: &CellStyle, features: RenderFeatures) -> String {
-    let mut codes: Vec<String> = Vec::new();
-
-    if features.style {
-        if style.bold {
-            codes.push("1".into());
-        }
-        if style.dim {
-            codes.push("2".into());
-        }
-        if style.italic {
-            codes.push("3".into());
-        }
-        if style.underline {
-            codes.push("4".into());
-        }
-        if style.inverse {
-            codes.push("7".into());
-        }
-    }
-
-    if features.color {
-        match style.fg_color {
-            Color::Default => {}
-            Color::Indexed { index } if index < 8 => {
-                codes.push(format!("{}", 30 + index));
-            }
-            Color::Indexed { index } => {
-                codes.push(format!("38;5;{index}"));
-            }
-            Color::Rgb { r, g, b } => {
-                codes.push(format!("38;2;{r};{g};{b}"));
-            }
-        }
-        match style.bg_color {
-            Color::Default => {}
-            Color::Indexed { index } if index < 8 => {
-                codes.push(format!("{}", 40 + index));
-            }
-            Color::Indexed { index } => {
-                codes.push(format!("48;5;{index}"));
-            }
-            Color::Rgb { r, g, b } => {
-                codes.push(format!("48;2;{r};{g};{b}"));
-            }
-        }
-    }
-
+    let codes = style_codes(&mask_style(style, features));
     if codes.is_empty() {
         String::new()
     } else {
-        format!("\x1b[{}m", codes.join(";"))
+        sgr(&codes)
     }
 }
 
-/// Render clusters as ANSI SGR-escaped text lines (`--format ansi`).
+/// Shortest SGR sequence that changes the pen from `from` to `to`.
 ///
-/// Produces a plain header line followed by rows of styled terminal output.
-/// Each non-default-styled cluster is wrapped with reset + SGR sequences.
-/// Lines containing any SGR are reset at the end. A cursor marker `[X]` is
-/// inserted at the cursor position.
+/// Emits only changed attributes (`22`/`23`/`24`/`27`/`39`/`49` to turn
+/// things off), falling back to a reset (`0`) plus the full style when that
+/// is shorter. Returns an empty string when nothing changes.
 #[must_use]
-pub fn render_ansi_lines(
+pub fn sgr_transition(from: &CellStyle, to: &CellStyle) -> String {
+    if from == to {
+        return String::new();
+    }
+
+    let mut delta: Vec<String> = Vec::new();
+    let intensity_off = (from.bold && !to.bold) || (from.dim && !to.dim);
+    if intensity_off {
+        delta.push("22".into());
+    }
+    if to.bold && (intensity_off || !from.bold) {
+        delta.push("1".into());
+    }
+    if to.dim && (intensity_off || !from.dim) {
+        delta.push("2".into());
+    }
+    for (was, now, on, off) in [
+        (from.italic, to.italic, "3", "23"),
+        (from.underline, to.underline, "4", "24"),
+        (from.inverse, to.inverse, "7", "27"),
+    ] {
+        if was != now {
+            delta.push(if now { on } else { off }.into());
+        }
+    }
+    if from.fg_color != to.fg_color {
+        delta.push(fg_code(to.fg_color));
+    }
+    if from.bg_color != to.bg_color {
+        delta.push(bg_code(to.bg_color));
+    }
+
+    let mut reset = vec!["0".to_string()];
+    reset.extend(style_codes(to));
+    if delta.join(";").len() < reset.join(";").len() {
+        sgr(&delta)
+    } else {
+        sgr(&reset)
+    }
+}
+
+/// Render one row's clusters (sorted by column) as SGR-minimized text.
+///
+/// The pen starts at the default style; trailing default-style whitespace is
+/// trimmed; a reset is appended only if the pen is not default at the end.
+fn render_ansi_row(clusters: &[&Cluster], features: RenderFeatures) -> String {
+    let default = CellStyle::default();
+    let Some(last) = clusters
+        .iter()
+        .rposition(|c| !(c.is_whitespace_only() && mask_style(&c.style, features) == default))
+    else {
+        return String::new();
+    };
+
+    let mut out = String::new();
+    let mut pen = default;
+    for (i, cluster) in clusters[..=last].iter().enumerate() {
+        let want = mask_style(&cluster.style, features);
+        let text = if i == last && want == default {
+            cluster.text.trim_end()
+        } else {
+            cluster.text.as_str()
+        };
+        out.push_str(&sgr_transition(&pen, &want));
+        pen = want;
+        out.push_str(text);
+    }
+    if pen != default {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Render the `ansi` format from clusters (as produced by [`segment_grid`]).
+///
+/// Clusters are grouped by row in a single pass. Each row starts from the
+/// default pen and only changed attributes are emitted (16 colours use
+/// 30–37/90–97 and 40–47/100–107, 256 colours `38;5;N`, RGB `38;2;r;g;b`).
+/// Trailing default-style spaces and trailing blank rows are dropped. There is
+/// no in-band cursor marker.
+#[must_use]
+pub fn render_ansi(
     clusters: &[Cluster],
-    cursor_row: u16,
-    cursor_col: u16,
-    rows: u16,
-    cols: u16,
+    total_rows: u16,
+    header: Option<&SnapshotHeader>,
+    opts: RenderOptions,
     features: RenderFeatures,
 ) -> String {
-    let mut output = String::new();
-
-    output.push_str(&format!(
-        "--- Terminal {cols}x{rows} | Cursor: ({cursor_row}, {cursor_col}) ---\n"
-    ));
-
-    for row in 0..rows {
-        let row_clusters: Vec<&Cluster> = clusters.iter().filter(|c| c.row == row).collect();
-        let mut in_sgr = false;
-
-        for cluster in &row_clusters {
-            let is_default_whitespace =
-                cluster.is_whitespace_only() && cluster.style == CellStyle::default();
-
-            let sgr = if is_default_whitespace {
-                String::new()
-            } else {
-                style_to_sgr(&cluster.style, features)
-            };
-
-            if !sgr.is_empty() {
-                output.push_str("\x1b[0m");
-                output.push_str(&sgr);
-                in_sgr = true;
-            } else if in_sgr {
-                output.push_str("\x1b[0m");
-                in_sgr = false;
-            }
-
-            emit_cluster_text(&mut output, cluster, cursor_row, cursor_col);
+    let mut by_row: Vec<Vec<&Cluster>> = vec![Vec::new(); total_rows as usize];
+    for cluster in clusters {
+        if let Some(row) = by_row.get_mut(cluster.row as usize) {
+            row.push(cluster);
         }
-
-        if in_sgr {
-            output.push_str("\x1b[0m");
-        }
-        output.push('\n');
     }
-
-    output
-}
-
-fn emit_cluster_text(output: &mut String, cluster: &Cluster, cursor_row: u16, cursor_col: u16) {
-    if cluster.row != cursor_row
-        || cursor_col < cluster.col
-        || cursor_col >= cluster.col + cluster.width
-    {
-        output.push_str(&cluster.text);
-        return;
-    }
-
-    let mut col_pos = cluster.col;
-    for (i, ch) in cluster.text.chars().enumerate() {
-        if col_pos == cursor_col {
-            let prefix: String = cluster.text.chars().take(i).collect();
-            output.push_str(&prefix);
-            output.push('[');
-            output.push(ch);
-            output.push(']');
-            let suffix: String = cluster.text.chars().skip(i + 1).collect();
-            output.push_str(&suffix);
-            return;
-        }
-        col_pos += UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
-    }
-
-    output.push_str(&cluster.text);
+    let range = opts.rows.map_or(0..total_rows, |r| r.resolve(total_rows));
+    let lines = range
+        .map(|r| {
+            let row = &mut by_row[r as usize];
+            row.sort_by_key(|c| c.col);
+            (r, render_ansi_row(row, features))
+        })
+        .collect();
+    assemble(lines, header, opts)
 }
 
 #[cfg(test)]
@@ -679,119 +676,6 @@ mod tests {
         let s = original.to_feature_string();
         let parsed = RenderFeatures::parse(&s).unwrap();
         assert_eq!(original, parsed);
-    }
-
-    // ========================================================================
-    // RenderMode conversion tests
-    // ========================================================================
-
-    #[test]
-    fn render_mode_default_is_color() {
-        assert_eq!(RenderMode::default(), RenderMode::Color);
-    }
-
-    #[test]
-    fn render_features_from_render_mode() {
-        assert_eq!(
-            RenderFeatures::from(RenderMode::Basic),
-            RenderFeatures::text_only()
-        );
-        assert_eq!(
-            RenderFeatures::from(RenderMode::Styled),
-            RenderFeatures::text_and_style()
-        );
-        assert_eq!(
-            RenderFeatures::from(RenderMode::Color),
-            RenderFeatures::full()
-        );
-    }
-
-    #[test]
-    fn render_mode_from_render_features() {
-        assert_eq!(
-            RenderMode::from(RenderFeatures::text_only()),
-            RenderMode::Basic
-        );
-        assert_eq!(
-            RenderMode::from(RenderFeatures::text_and_style()),
-            RenderMode::Styled
-        );
-        assert_eq!(RenderMode::from(RenderFeatures::full()), RenderMode::Color);
-        // color without style → Color (has color)
-        assert_eq!(
-            RenderMode::from(RenderFeatures::text_and_color()),
-            RenderMode::Color
-        );
-    }
-
-    // ========================================================================
-    // compact_style tests
-    // ========================================================================
-
-    #[test]
-    fn compact_style_default_is_empty() {
-        let style = CellStyle::default();
-        let compact = compact_style(&style);
-        assert_eq!(compact, Value::Object(serde_json::Map::new()));
-    }
-
-    #[test]
-    fn compact_style_bold_only() {
-        let style = CellStyle::new().with_bold(true);
-        let compact = compact_style(&style);
-        assert_eq!(compact["b"], Value::Bool(true));
-        assert!(compact.get("i").is_none());
-    }
-
-    #[test]
-    fn compact_style_all_attrs() {
-        let style = CellStyle::new()
-            .with_bold(true)
-            .with_italic(true)
-            .with_dim(true)
-            .with_underline(true)
-            .with_inverse(true);
-        let compact = compact_style(&style);
-        assert_eq!(compact["b"], Value::Bool(true));
-        assert_eq!(compact["i"], Value::Bool(true));
-        assert_eq!(compact["d"], Value::Bool(true));
-        assert_eq!(compact["u"], Value::Bool(true));
-        assert_eq!(compact["v"], Value::Bool(true));
-    }
-
-    // ========================================================================
-    // compact_color tests
-    // ========================================================================
-
-    #[test]
-    fn compact_color_default_is_empty() {
-        let style = CellStyle::default();
-        let compact = compact_color(&style);
-        assert_eq!(compact, Value::Object(serde_json::Map::new()));
-    }
-
-    #[test]
-    fn compact_color_indexed_fg() {
-        let style = CellStyle::new().with_fg(Color::indexed(1));
-        let compact = compact_color(&style);
-        assert_eq!(compact["fg"], Value::Number(1.into()));
-    }
-
-    #[test]
-    fn compact_color_rgb_bg() {
-        let style = CellStyle::new().with_bg(Color::rgb(255, 128, 0));
-        let compact = compact_color(&style);
-        assert_eq!(compact["bg"], Value::String("#ff8000".into()));
-    }
-
-    #[test]
-    fn compact_color_both() {
-        let style = CellStyle::new()
-            .with_fg(Color::indexed(1))
-            .with_bg(Color::rgb(0, 0, 0));
-        let compact = compact_color(&style);
-        assert_eq!(compact["fg"], Value::Number(1.into()));
-        assert_eq!(compact["bg"], Value::String("#000000".into()));
     }
 
     // ========================================================================
@@ -939,139 +823,6 @@ mod tests {
     }
 
     // ========================================================================
-    // build_style_map tests
-    // ========================================================================
-
-    #[test]
-    fn build_style_map_empty_grid_no_entries() {
-        let grid = SimpleGrid::from_text(&["hello"], 5);
-        let map = build_style_map(&grid);
-        assert!(map.is_empty(), "Default style should produce no entries");
-    }
-
-    #[test]
-    fn build_style_map_bold_range() {
-        let mut grid = SimpleGrid::from_text(&["Hello World"], 11);
-        let bold = CellStyle::new().with_bold(true);
-        grid.style_range(0, 0, 5, bold);
-
-        let map = build_style_map(&grid);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map[0].r, 0);
-        assert_eq!(map[0].c, 0);
-        assert_eq!(map[0].l, 5);
-        assert_eq!(map[0].s["b"], Value::Bool(true));
-    }
-
-    #[test]
-    fn build_style_map_multiple_ranges() {
-        let mut grid = SimpleGrid::from_text(&["AABBBCC"], 7);
-        grid.style_range(0, 0, 2, CellStyle::new().with_bold(true));
-        grid.style_range(0, 2, 5, CellStyle::new().with_italic(true));
-        grid.style_range(0, 5, 7, CellStyle::new().with_underline(true));
-
-        let map = build_style_map(&grid);
-        assert_eq!(map.len(), 3);
-        assert_eq!(map[0].s["b"], Value::Bool(true));
-        assert_eq!(map[1].s["i"], Value::Bool(true));
-        assert_eq!(map[2].s["u"], Value::Bool(true));
-    }
-
-    #[test]
-    fn build_style_map_multirow() {
-        let mut grid = SimpleGrid::from_text(&["Line1", "Line2"], 5);
-        grid.style_range(0, 0, 5, CellStyle::new().with_bold(true));
-        grid.style_range(1, 0, 5, CellStyle::new().with_dim(true));
-
-        let map = build_style_map(&grid);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[0].r, 0);
-        assert_eq!(map[1].r, 1);
-    }
-
-    // ========================================================================
-    // build_color_map tests
-    // ========================================================================
-
-    #[test]
-    fn build_color_map_empty_grid_no_entries() {
-        let grid = SimpleGrid::from_text(&["hello"], 5);
-        let map = build_color_map(&grid);
-        assert!(map.is_empty(), "Default color should produce no entries");
-    }
-
-    #[test]
-    fn build_color_map_fg_range() {
-        let mut grid = SimpleGrid::from_text(&["RedText"], 7);
-        grid.style_range(0, 0, 3, CellStyle::new().with_fg(Color::indexed(1)));
-
-        let map = build_color_map(&grid);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map[0].r, 0);
-        assert_eq!(map[0].c, 0);
-        assert_eq!(map[0].l, 3);
-        assert_eq!(map[0].s["fg"], Value::Number(1.into()));
-    }
-
-    #[test]
-    fn build_color_map_bg_range() {
-        let mut grid = SimpleGrid::from_text(&["Highlighted"], 11);
-        grid.style_range(0, 0, 11, CellStyle::new().with_bg(Color::rgb(255, 255, 0)));
-
-        let map = build_color_map(&grid);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map[0].s["bg"], Value::String("#ffff00".into()));
-    }
-
-    #[test]
-    fn build_color_map_ignores_style_only() {
-        let mut grid = SimpleGrid::from_text(&["BoldOnly"], 8);
-        grid.style_range(0, 0, 8, CellStyle::new().with_bold(true));
-
-        let map = build_color_map(&grid);
-        assert!(map.is_empty(), "Bold-only should not appear in color_map");
-    }
-
-    // ========================================================================
-    // style_map and color_map independence tests
-    // ========================================================================
-
-    #[test]
-    fn style_map_ignores_color_only() {
-        let mut grid = SimpleGrid::from_text(&["Colored"], 7);
-        grid.style_range(0, 0, 7, CellStyle::new().with_fg(Color::indexed(1)));
-
-        let style_map = build_style_map(&grid);
-        assert!(
-            style_map.is_empty(),
-            "Color-only should not appear in style_map"
-        );
-    }
-
-    #[test]
-    fn combined_style_and_color() {
-        let mut grid = SimpleGrid::from_text(&["BoldRed"], 7);
-        let style = CellStyle::new().with_bold(true).with_fg(Color::indexed(1));
-        grid.style_range(0, 0, 7, style);
-
-        let style_map = build_style_map(&grid);
-        let color_map = build_color_map(&grid);
-
-        assert_eq!(style_map.len(), 1);
-        assert_eq!(color_map.len(), 1);
-        assert_eq!(style_map[0].s["b"], Value::Bool(true));
-        assert_eq!(color_map[0].s["fg"], Value::Number(1.into()));
-    }
-
-    #[test]
-    fn segment_grid_includes_whitespace() {
-        let grid = SimpleGrid::from_text(&["A B"], 3);
-        let clusters = segment_grid(&grid);
-        assert_eq!(clusters.len(), 1);
-        assert_eq!(clusters[0].text, "A B");
-    }
-
-    // ========================================================================
     // style_to_sgr tests (now uses RenderFeatures)
     // ========================================================================
 
@@ -1182,118 +933,228 @@ mod tests {
     }
 
     // ========================================================================
-    // render_ansi_lines tests (now uses RenderFeatures)
+    // RowRange tests
     // ========================================================================
 
     #[test]
-    fn render_plain_text_no_sgr() {
-        let grid = SimpleGrid::from_text(&["hello"], 5);
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 5, RenderFeatures::full());
-        assert!(
-            !out.lines().skip(1).any(|l| l.contains('\x1b')),
-            "Default-style text should have no escape sequences"
+    fn row_range_parse_forms() {
+        assert_eq!(
+            RowRange::parse("2:5").unwrap(),
+            RowRange {
+                start: Some(2),
+                end: Some(5)
+            }
         );
-        assert!(out.contains("hello"));
-    }
-
-    #[test]
-    fn render_bold_cluster() {
-        let mut grid = SimpleGrid::from_text(&["bold"], 4);
-        grid.style_range(0, 0, 4, CellStyle::new().with_bold(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(line.contains("\x1b[1m"), "Should contain bold SGR");
-        assert!(line.ends_with("\x1b[0m"), "Should end with reset");
-        assert!(line.contains("bold"));
-    }
-
-    #[test]
-    fn render_cursor_marker_styled() {
-        let mut grid = SimpleGrid::from_text(&["ABCD"], 4);
-        grid.style_range(0, 0, 4, CellStyle::new().with_bold(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 0, 2, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.contains("[C]"),
-            "Cursor marker should wrap 'C': {line}"
+        assert_eq!(
+            RowRange::parse("-3:").unwrap(),
+            RowRange {
+                start: Some(-3),
+                end: None
+            }
         );
-        assert!(line.contains("\x1b[1m"), "SGR should still be present");
+        assert_eq!(
+            RowRange::parse(":4").unwrap(),
+            RowRange {
+                start: None,
+                end: Some(4)
+            }
+        );
+        assert_eq!(RowRange::parse(":").unwrap(), RowRange::default());
+        assert_eq!(
+            RowRange::parse("7").unwrap(),
+            RowRange {
+                start: Some(7),
+                end: Some(8)
+            }
+        );
+        assert!(RowRange::parse("a:b").is_err());
+        assert!(RowRange::parse("").is_err());
     }
 
     #[test]
-    fn render_multirow() {
-        let grid = SimpleGrid::from_text(&["row0", "row1"], 4);
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 2, 4, RenderFeatures::full());
+    fn row_range_resolve_python_like() {
+        assert_eq!(RowRange::parse("2:5").unwrap().resolve(24), 2..5);
+        assert_eq!(RowRange::parse("-3:").unwrap().resolve(24), 21..24);
+        assert_eq!(RowRange::parse(":-20").unwrap().resolve(24), 0..4);
+        assert_eq!(RowRange::parse("10:100").unwrap().resolve(24), 10..24);
+        assert_eq!(RowRange::parse("5:2").unwrap().resolve(24), 5..5);
+        assert_eq!(RowRange::parse("-1").unwrap().resolve(24), 23..24);
+        assert_eq!(RowRange::parse("-100:").unwrap().resolve(24), 0..24);
+    }
+
+    #[test]
+    fn filter_rows_range_and_blank() {
+        let grid = SimpleGrid::from_text(&["a", "", "c", ""], 3);
+        let rows = build_rows(&grid, RenderFeatures::full());
+        let all = filter_rows(rows.clone(), None, 4, true);
+        assert_eq!(all.iter().map(|r| r.r).collect::<Vec<_>>(), vec![0, 2]);
+        let ranged = filter_rows(rows, Some(RowRange::parse("1:").unwrap()), 4, false);
+        assert_eq!(
+            ranged.iter().map(|r| r.r).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    // ========================================================================
+    // Header and text renderer tests
+    // ========================================================================
+
+    fn header(visible: bool) -> SnapshotHeader {
+        SnapshotHeader {
+            session: "sh".into(),
+            size: TerminalSize { cols: 80, rows: 24 },
+            cursor: CursorState {
+                row: 6,
+                col: 0,
+                visible,
+            },
+            hash: "0123456789abcdef".into(),
+            status: "running".into(),
+        }
+    }
+
+    #[test]
+    fn header_line_format() {
+        assert_eq!(
+            header(true).line(),
+            "# session=sh size=80x24 cursor=6,0 visible hash=0123456789abcdef status=running"
+        );
+        assert!(header(false).line().contains("cursor=6,0 hidden "));
+    }
+
+    #[test]
+    fn text_trims_and_drops_trailing_blank_rows() {
+        let grid = SimpleGrid::from_text(&["hello   ", "", "world", "", ""], 8);
+        let rows = build_rows(&grid, RenderFeatures::text_only());
+        let out = render_text(&rows, 5, None, RenderOptions::default());
+        assert_eq!(out, "hello\n\nworld\n");
+    }
+
+    #[test]
+    fn text_with_header_and_line_numbers() {
+        let grid = SimpleGrid::from_text(&["a", "b"], 4);
+        let rows = build_rows(&grid, RenderFeatures::text_only());
+        let opts = RenderOptions {
+            line_numbers: true,
+            rows: None,
+        };
+        let out = render_text(&rows, 2, Some(&header(true)), opts);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[1].contains("row0"));
-        assert!(lines[2].contains("row1"));
+        assert!(lines[0].starts_with("# session=sh "));
+        assert_eq!(lines[1], " 0│a");
+        assert_eq!(lines[2], " 1│b");
     }
 
     #[test]
-    fn render_empty_grid() {
-        let out = render_ansi_lines(&[], 0, 0, 0, 10, RenderFeatures::full());
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("--- Terminal"));
-    }
-
-    #[test]
-    fn render_header_no_sgr() {
-        let mut grid = SimpleGrid::from_text(&["styled"], 6);
-        grid.style_range(0, 0, 6, CellStyle::new().with_bold(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 0, 0, 1, 6, RenderFeatures::full());
-        let header = out.lines().next().unwrap();
-        assert!(
-            !header.contains('\x1b'),
-            "Header must not contain escape sequences: {header}"
-        );
-    }
-
-    #[test]
-    fn render_line_ends_with_reset() {
-        let mut grid = SimpleGrid::from_text(&["text"], 4);
-        grid.style_range(0, 0, 4, CellStyle::new().with_italic(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.ends_with("\x1b[0m"),
-            "Line with SGR must end with reset: {line}"
-        );
-    }
-
-    #[test]
-    fn render_cursor_marker_default_style() {
+    fn text_has_no_cursor_marker() {
         let grid = SimpleGrid::from_text(&["ABCD"], 4);
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 0, 1, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.contains("A[B]CD"),
-            "Cursor at col 1 should wrap 'B': {line}"
+        let rows = build_rows(&grid, RenderFeatures::text_only());
+        let out = render_text(&rows, 1, Some(&header(true)), RenderOptions::default());
+        assert_eq!(out.lines().nth(1), Some("ABCD"));
+        assert!(!out.contains('['));
+    }
+
+    #[test]
+    fn text_row_range_filters_rows() {
+        let grid = SimpleGrid::from_text(&["r0", "r1", "r2", "r3"], 4);
+        let rows = build_rows(&grid, RenderFeatures::text_only());
+        let opts = RenderOptions {
+            line_numbers: true,
+            rows: Some(RowRange::parse("-2:").unwrap()),
+        };
+        assert_eq!(render_text(&rows, 4, None, opts), " 2│r2\n 3│r3\n");
+    }
+
+    #[test]
+    fn text_accepts_sparse_rows() {
+        let rows = vec![RowEntry {
+            r: 2,
+            t: "x".into(),
+            spans: vec![],
+        }];
+        assert_eq!(
+            render_text(&rows, 24, None, RenderOptions::default()),
+            "\n\nx\n"
+        );
+    }
+
+    // ========================================================================
+    // ANSI renderer tests
+    // ========================================================================
+
+    fn ansi(grid: &SimpleGrid, features: RenderFeatures) -> String {
+        render_ansi(
+            &segment_grid(grid),
+            grid.rows(),
+            None,
+            RenderOptions::default(),
+            features,
+        )
+    }
+
+    #[test]
+    fn ansi_plain_text_no_sgr() {
+        let grid = SimpleGrid::from_text(&["hello"], 10);
+        assert_eq!(ansi(&grid, RenderFeatures::full()), "hello\n");
+    }
+
+    #[test]
+    fn ansi_no_leading_reset_from_default_state() {
+        let mut grid = SimpleGrid::from_text(&["bold"], 10);
+        grid.style_range(0, 0, 4, CellStyle::new().with_bold(true));
+        assert_eq!(ansi(&grid, RenderFeatures::full()), "\x1b[1mbold\x1b[0m\n");
+    }
+
+    #[test]
+    fn ansi_emits_only_deltas() {
+        let mut grid = SimpleGrid::from_text(&["AABBCC"], 6);
+        grid.style_range(0, 0, 2, CellStyle::new().with_bold(true));
+        grid.style_range(
+            0,
+            2,
+            4,
+            CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
+        );
+        grid.style_range(0, 4, 6, CellStyle::new().with_fg(Color::indexed(1)));
+        assert_eq!(
+            ansi(&grid, RenderFeatures::full()),
+            "\x1b[1mAA\x1b[31mBB\x1b[22mCC\x1b[0m\n"
         );
     }
 
     #[test]
-    fn render_default_whitespace_no_sgr() {
+    fn ansi_bright_colors_use_short_codes() {
+        let mut grid = SimpleGrid::from_text(&["ab"], 2);
+        grid.style_range(
+            0,
+            0,
+            1,
+            CellStyle::new()
+                .with_fg(Color::indexed(9))
+                .with_bg(Color::indexed(12)),
+        );
+        grid.style_range(0, 1, 2, CellStyle::new().with_fg(Color::indexed(200)));
+        assert_eq!(
+            ansi(&grid, RenderFeatures::full()),
+            "\x1b[91;104ma\x1b[0;38;5;200mb\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn ansi_trims_trailing_default_spaces_but_keeps_styled() {
         let grid = SimpleGrid::from_text(&["Hi   "], 5);
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 5, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            !line.contains('\x1b'),
-            "Default whitespace should not emit SGR"
+        assert_eq!(ansi(&grid, RenderFeatures::full()), "Hi\n");
+
+        let mut grid = SimpleGrid::from_text(&["Hi   "], 5);
+        grid.style_range(0, 2, 5, CellStyle::new().with_bg(Color::indexed(4)));
+        assert_eq!(
+            ansi(&grid, RenderFeatures::full()),
+            "Hi\x1b[44m   \x1b[0m\n"
         );
     }
 
     #[test]
-    fn render_style_features_filters_colors() {
+    fn ansi_style_features_filter() {
         let mut grid = SimpleGrid::from_text(&["test"], 4);
         grid.style_range(
             0,
@@ -1301,122 +1162,59 @@ mod tests {
             4,
             CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
         );
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 4, RenderFeatures::text_and_style());
-        let line = out.lines().nth(1).unwrap();
-        assert!(line.contains("\x1b[1m"), "Bold should be present");
-        assert!(
-            !line.contains("31"),
-            "Fg color should be filtered with style-only features"
+        assert_eq!(
+            ansi(&grid, RenderFeatures::text_and_style()),
+            "\x1b[1mtest\x1b[0m\n"
+        );
+        assert_eq!(
+            ansi(&grid, RenderFeatures::text_and_color()),
+            "\x1b[31mtest\x1b[0m\n"
+        );
+        assert_eq!(ansi(&grid, RenderFeatures::text_only()), "test\n");
+    }
+
+    #[test]
+    fn ansi_header_is_plain_and_rows_filtered() {
+        let mut grid = SimpleGrid::from_text(&["r0", "r1"], 4);
+        grid.style_range(1, 0, 2, CellStyle::new().with_bold(true));
+        let opts = RenderOptions {
+            line_numbers: true,
+            rows: Some(RowRange::parse("1:").unwrap()),
+        };
+        let out = render_ansi(
+            &segment_grid(&grid),
+            2,
+            Some(&header(true)),
+            opts,
+            RenderFeatures::full(),
+        );
+        assert_eq!(
+            out,
+            format!("{}\n 1│\x1b[1mr1\x1b[0m\n", header(true).line())
         );
     }
 
     #[test]
-    fn render_text_only_strips_all_sgr() {
-        let mut grid = SimpleGrid::from_text(&["color"], 5);
-        grid.style_range(
-            0,
-            0,
-            5,
-            CellStyle::new().with_bold(true).with_fg(Color::indexed(1)),
-        );
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 5, RenderFeatures::text_only());
-        for line in out.lines() {
-            assert!(
-                !line.contains('\x1b'),
-                "text_only features should strip all SGR: {line}"
-            );
-        }
-    }
-
-    #[test]
-    fn render_mixed_styled_unstyled_lines() {
-        let mut grid = SimpleGrid::from_text(&["styled", "plain."], 6);
-        grid.style_range(0, 0, 6, CellStyle::new().with_bold(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 2, 6, RenderFeatures::full());
-        let lines: Vec<&str> = out.lines().collect();
-        assert!(
-            lines[1].contains('\x1b'),
-            "Styled row should have SGR: {}",
-            lines[1]
-        );
-        assert!(
-            !lines[2].contains('\x1b'),
-            "Unstyled row should have no SGR: {}",
-            lines[2]
-        );
-    }
-
-    #[test]
-    fn render_cursor_at_end_of_line() {
+    fn ansi_has_no_cursor_marker() {
         let grid = SimpleGrid::from_text(&["ABCD"], 4);
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 0, 3, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.contains("[D]"),
-            "Cursor at last col should wrap 'D': {line}"
-        );
+        assert_eq!(ansi(&grid, RenderFeatures::full()), "ABCD\n");
     }
 
     #[test]
-    fn render_all_default_styles() {
-        let grid = SimpleGrid::from_text(&["aaa", "bbb"], 3);
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 2, 3, RenderFeatures::full());
-        for (i, line) in out.lines().skip(1).enumerate() {
-            assert!(
-                !line.contains('\x1b'),
-                "Row {i} with default style should have no SGR: {line}"
-            );
-        }
-    }
-
-    #[test]
-    fn render_trailing_whitespace_styled() {
-        let mut grid = SimpleGrid::from_text(&["Hi   "], 5);
-        grid.style_range(0, 0, 5, CellStyle::new().with_bold(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 5, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.contains("\x1b[1m"),
-            "Styled trailing whitespace should emit SGR: {line}"
-        );
-    }
-
-    #[test]
-    fn render_style_transition_mid_line() {
-        let mut grid = SimpleGrid::from_text(&["AABB"], 4);
-        grid.style_range(0, 0, 2, CellStyle::new().with_bold(true));
-        grid.style_range(0, 2, 4, CellStyle::new().with_italic(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 99, 99, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.contains("\x1b[0m"),
-            "Reset expected between style transitions: {line}"
-        );
-        assert!(line.contains("\x1b[1m"), "Bold SGR expected: {line}");
-        assert!(line.contains("\x1b[3m"), "Italic SGR expected: {line}");
-    }
-
-    #[test]
-    fn render_cursor_on_styled_whitespace() {
-        let mut grid = SimpleGrid::from_text(&["A B "], 4);
-        grid.style_range(0, 0, 4, CellStyle::new().with_italic(true));
-        let clusters = segment_grid(&grid);
-        let out = render_ansi_lines(&clusters, 0, 1, 1, 4, RenderFeatures::full());
-        let line = out.lines().nth(1).unwrap();
-        assert!(
-            line.contains("[ ]"),
-            "Cursor on space should show [ ]: {line}"
-        );
-        assert!(
-            line.contains("\x1b[3m"),
-            "Italic SGR should be present: {line}"
+    fn sgr_transition_cases() {
+        let d = CellStyle::default();
+        let bold = CellStyle::new().with_bold(true);
+        let dim = CellStyle::new().with_dim(true);
+        assert_eq!(sgr_transition(&d, &d), "");
+        assert_eq!(sgr_transition(&d, &bold), "\x1b[1m");
+        assert_eq!(sgr_transition(&bold, &d), "\x1b[0m");
+        assert_eq!(sgr_transition(&bold, &dim), "\x1b[0;2m");
+        let red_ul = CellStyle::new()
+            .with_underline(true)
+            .with_fg(Color::indexed(1));
+        assert_eq!(
+            sgr_transition(&red_ul, &CellStyle::new().with_fg(Color::indexed(1))),
+            "\x1b[24m"
         );
     }
 }
