@@ -689,32 +689,31 @@ impl Session {
     }
 
     /// Current change generation.
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub fn generation(&self) -> u64 {
         *self.shared.generation.borrow()
     }
 
     /// When the terminal state last changed.
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub fn last_change_at(&self) -> Instant {
         *lock(&self.shared.last_change_at)
     }
 
     /// Screen hash captured immediately before the most recent input write.
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub fn last_input_hash(&self) -> Option<String> {
         lock(&self.shared.last_input_hash).clone()
     }
 
     /// Run `f` against the live emulator. Keep `f` short and synchronous: the
     /// reader thread is blocked while it runs.
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub fn with_screen<R>(&self, f: impl FnOnce(&TerminalEmulator) -> R) -> R {
         f(&lock(&self.shared.screen).emulator)
     }
 
     /// Write one buffer of input atomically. See [`Session::write_input`].
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub async fn write_bytes(&self, bytes: &[u8]) -> Result<(), ApiError> {
         self.write_input(&[bytes.to_vec()], Duration::ZERO).await
     }
@@ -722,7 +721,7 @@ impl Session {
     /// Wait until `check` yields a value, re-evaluating after every change
     /// and on the [`SAFETY_TICK`]. Returns `None` once `deadline` passes (after
     /// one final check).
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub async fn wait_until<T>(
         &self,
         deadline: Instant,
@@ -741,7 +740,7 @@ impl Session {
     }
 
     /// Wait for the process to exit; returns the exit status, or `None` on timeout.
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub async fn wait_exit(&self, deadline: Instant) -> Option<SessionStatus> {
         self.wait_until(deadline, |s| {
             let status = s.status();
