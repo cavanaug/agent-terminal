@@ -1,20 +1,66 @@
 //! CLI argument parsing with clap derive macros.
 
+use agent_terminal_core::format::{RenderFeature, RenderFeatures, RowRange};
+use agent_terminal_core::protocol::{ScrollDirection, SnapshotFormat};
 use clap::{Parser, Subcommand, ValueEnum};
 
-const SESSION_HELP: &str = "Target session by name or ID [default: default]";
+/// Largest accepted terminal dimension (`--size`, `resize`).
+pub const MAX_TERM_DIM: u16 = 500;
 
-/// Terminal automation for AI agents.
+/// Drive terminal (TUI) programs in managed PTY sessions — built for AI agents.
 ///
-/// Spawn TUI applications in managed PTY sessions and interact with them
-/// programmatically. Designed for AI agent consumption with structured
-/// JSON output and stable element references.
+/// Sessions live in a background daemon that starts automatically. Commands
+/// that need a session use -s NAME, else the session named `default`, else
+/// the only session.
 #[derive(Debug, Parser)]
-#[command(name = "agent-terminal", version)]
+#[command(
+    name = "agent-terminal",
+    version,
+    after_help = "\
+Exit codes:
+  0 ok   1 spawn/write/internal failure   2 invalid input or usage
+  3 session/ref/target not found   4 timeout   5 session exited
+  6 daemon unavailable   7 mouse/feature not supported
+
+Example:
+  agent-terminal spawn --name sh -- bash
+  agent-terminal wait -s sh '$ '
+  agent-terminal snapshot -s sh
+  agent-terminal close sh"
+)]
 pub struct Cli {
+    /// Target session (name or id)
+    #[arg(
+        short = 's',
+        long,
+        global = true,
+        env = "AGENT_TERMINAL_SESSION",
+        value_name = "NAME|ID"
+    )]
+    pub session: Option<String>,
+
     /// Daemon instance to talk to (selects the socket) [default: default]
-    #[arg(long, global = true, value_name = "NAME")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_TERMINAL_INSTANCE",
+        value_name = "NAME"
+    )]
     pub instance: Option<String>,
+
+    /// Print one JSON envelope: {"ok":true,"data":…} or {"ok":false,"error":…}
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_TERMINAL_JSON",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
+    pub json: bool,
+
+    /// Pretty-print JSON output
+    #[arg(long, global = true)]
+    pub pretty: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -22,160 +68,85 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Spawn a new TUI application in a managed PTY session
+    /// Start a program in a new PTY session (prints the session name)
     #[command(after_help = "\
 Examples:
-  agent-terminal spawn htop                    # Simple command
-  agent-terminal spawn vim file.txt            # Command with arguments
-  agent-terminal spawn --name editor vim       # Named session for easy reference
-  agent-terminal spawn --cwd /tmp bash         # Start bash in /tmp directory
-    agent-terminal spawn bash -c 'echo hello'    # Shell command with args")]
+  agent-terminal spawn -- htop
+  agent-terminal spawn --name editor -- vim file.txt
+  agent-terminal spawn --size 120x40 --cwd /tmp -- bash -c 'ls; exec bash'")]
     Spawn(SpawnArgs),
 
-    /// Compare structured terminal state snapshots
-    #[command(
-        after_help = "Examples:\n  agent-terminal diff snapshot\n  agent-terminal diff snapshot -s editor\n  agent-terminal diff snapshot --baseline /tmp/base.json"
-    )]
-    Diff(DiffArgs),
+    /// List sessions (running and exited)
+    #[command(alias = "list-sessions")]
+    Ls,
 
-    /// Kill a session and its child process
-    Kill(KillArgs),
+    /// Close a session: kill it if running, then remove it
+    #[command(alias = "kill")]
+    Close(CloseArgs),
 
-    /// Get a snapshot of the terminal screen
-    #[command(after_help = "\
-Output format (--format):
-  ansi  ANSI-escaped text with color/style — renders in terminal (default)
-  json  Structured JSON with 'rows' array — designed for LLM/agent consumption
+    /// Stop the daemon and every session
+    Stop,
 
-Render features (--render):
-  Comma-separated list of: text, style, color (default: text,style,color)
-  text   Plain text content (always included)
-  style  Text attributes: bold, italic, dim, underline, inverse
-  color  Foreground and background colors
+    /// Run the daemon (normally started automatically)
+    #[command(hide = true)]
+    Daemon(DaemonArgs),
 
-Token budget examples for LLM/agent use:
-  --render text              Plain text only (minimum tokens)
-  --render text,color        Text + colors, no bold/italic info
-  --render text,style,color  Full data (default)
-
-Examples:
-  agent-terminal snapshot                              # ANSI output (default)
-  agent-terminal snapshot --format json               # JSON rows for agent consumption
-  agent-terminal snapshot --format json --render text # Minimal tokens: text only
-  agent-terminal snapshot -s editor                   # Snapshot a specific session
-
-Wait for change:
-  HASH=$(agent-terminal snapshot --format json | jq -r '.content_hash')
-  agent-terminal press Enter
-  agent-terminal snapshot --await-change $HASH           # Block until screen changes
-  agent-terminal snapshot --await-change $HASH --settle 100  # Wait for 100ms stability
-
-JQ examples (--format json):
-  agent-terminal snapshot --format json | jq '.rows[] | select(.r == 5)'
-  agent-terminal snapshot --format json | jq '.rows[] | select(.t | contains(\"error\"))'
-  agent-terminal snapshot --format json | jq '[.rows[].t]'  # All row text as array")]
-    Snapshot(SnapshotArgs),
-
-    /// Type text at the current cursor position
-    #[command(
-        name = "type",
-        after_help = "\
-Examples:
-  agent-terminal type 'Hello, world!'          # Type literal text
-  agent-terminal type \"line1\\nline2\"          # Type with newline (shell escaping)
-  agent-terminal type -s editor ':wq'          # Type in a specific session"
-    )]
+    /// Type literal text at the cursor
+    #[command(name = "type")]
     Type(TypeArgs),
 
-    /// Send a key, key combination, or key sequence
-    #[command(
-        name = "press",
-        visible_alias = "key",
-        after_long_help = "\
-Supported Keys:
-  Navigation:  Enter, Tab, Escape, Backspace, Space, Delete, Insert
-  Arrows:      ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown
-  Function:    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
-  Modifiers:   Control+<key>, Meta+<key>, Option+<key>, Shift+<key>
-  Preferred:   Use agent-terminal press with Control+<key>, Meta+<key>, Option+<key>, and Arrow...
-  Compatibility: key ..., Ctrl+<key>, Alt+<key>, and short arrows like Up still work
+    /// Press keys
+    #[command(alias = "key")]
+    Press(PressArgs),
 
-Key Sequences:
-  Space-separated keys are sent in order. Useful for chords like Emacs Control+X m.
-
-Examples:
-  agent-terminal press Enter                   # Press enter
-  agent-terminal press Control+C               # Send interrupt signal
-  agent-terminal press Meta+F                  # Meta+F (often opens File menu)
-  agent-terminal press Option+F                # Option+F on macOS terminals
-  agent-terminal press ArrowUp                 # Arrow key using preferred spelling
-  agent-terminal press \"Control+X m\"          # Emacs chord: Control+X then m
-  agent-terminal press \"Escape : w q Enter\"    # vim :wq sequence
-  agent-terminal press -s editor Escape        # Send Escape to specific session
-  agent-terminal press \"a b c\" --delay 50      # Send a, b, c with 50ms delay between"
-    )]
-    Key(KeyArgs),
-
-    /// Click at a specific row and column coordinate
-    #[command(after_help = "\
-Click at a specific position in the terminal using 0-indexed coordinates.
-Use 'agent-terminal snapshot' to see cursor position and terminal dimensions.
-
-Examples:
-  agent-terminal click 10 5                    # Click at row 10, column 5
-  agent-terminal click -s editor 5 20          # Click in a specific session")]
+    /// Click at a row and column (0-indexed)
     Click(ClickArgs),
 
-    /// Scroll the terminal up or down
+    /// Scroll up or down
     Scroll(ScrollArgs),
-
-    /// List all active sessions
-    ListSessions,
 
     /// Resize the terminal
     Resize(ResizeArgs),
 
-    /// Wait for literal text or a regex to appear on screen
-    #[command(
-        name = "wait",
-        visible_alias = "wait-for",
-        after_long_help = "\
-Simple sync:
-  Use agent-terminal wait for literal text or regex polling when you just need to
-  know whether terminal output has appeared.
+    /// Wait for text or a regex to appear on screen
+    #[command(alias = "wait-for")]
+    Wait(WaitArgs),
 
-Advanced terminal-state sync:
-  Use agent-terminal snapshot --await-change <content_hash> --settle <ms> when you
-  need to wait for the screen to both change and stabilize before continuing.
+    /// Print the screen
+    #[command(after_help = "\
+Formats (--format; default: ansi on a terminal, text when piped, json with --json):
+  text  header line + plain rows
+  ansi  header line + rows with minimal ANSI styling
+  json  structured snapshot (schema 1): rows with style spans, cursor, hash
+
+Header: # session=NAME size=80x24 cursor=ROW,COL visible hash=HEX status=running
 
 Examples:
-  agent-terminal wait 'Ready'                  # Wait for literal text
-  agent-terminal wait -r 'error|warning'       # Wait for regex pattern
-  agent-terminal wait -t 5000 'Done'           # Wait up to 5 seconds
-  agent-terminal wait -s editor '~'            # Wait in specific session
+  agent-terminal snapshot -s editor
+  agent-terminal snapshot --rows -5: -n            # last five rows, numbered
+  agent-terminal snapshot --format json --render text
+  agent-terminal snapshot --elements               # list clickable elements (@e1 …)
+  agent-terminal snapshot --save                   # also save JSON under $XDG_STATE_HOME")]
+    Snapshot(SnapshotArgs),
 
-Compatibility:
-  agent-terminal wait-for ... remains supported as a compatibility alias
-  agent-terminal wait-for 'Ready'             # Compatibility alias for wait"
-    )]
-    WaitFor(WaitForArgs),
+    /// Show what changed on screen
+    #[command(after_help = "\
+Modes:
+  diff                          current screen vs the last snapshot returned for the session
+  diff --against FILE           current screen vs a saved JSON snapshot
+  diff --before A --after B     two saved JSON snapshots (no daemon needed)
 
-    /// Show an end-to-end usage example
-    Examples,
+Rows are 0-based. Text output is unified-diff-like; '# cursor' and
+'# style changed rows' lines report cursor moves and style-only changes.")]
+    Diff(DiffArgs),
 
-    /// Generate shell completions
+    /// Print shell completions
     #[command(after_help = "\
 Examples:
   agent-terminal completions bash > ~/.local/share/bash-completion/completions/agent-terminal
   agent-terminal completions zsh > ~/.zfunc/_agent-terminal
   agent-terminal completions fish > ~/.config/fish/completions/agent-terminal.fish")]
     Completions(CompletionsArgs),
-
-    /// Start the daemon process (usually auto-started)
-    Daemon(DaemonArgs),
-
-    /// Stop the daemon process
-    Stop,
 }
 
 #[derive(Debug, clap::Args)]
@@ -186,91 +157,34 @@ pub struct DaemonArgs {
 }
 
 #[derive(Debug, clap::Args)]
-pub struct DiffArgs {
-    #[command(subcommand)]
-    pub command: DiffCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum DiffCommands {
-    #[command(after_help = "\
-Examples:
-  agent-terminal diff snapshot
-  agent-terminal diff snapshot -s editor
-  agent-terminal diff snapshot --baseline /tmp/base.json
-  agent-terminal diff snapshot --before /tmp/before.json --after /tmp/after.json")]
-    Snapshot(DiffSnapshotArgs),
-}
-
-#[derive(Debug, clap::Args)]
-pub struct DiffSnapshotArgs {
-    #[arg(short, long, help = SESSION_HELP, conflicts_with_all = ["before", "after"])]
-    pub session: Option<String>,
-
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["before", "after"])]
-    pub workspace: Option<String>,
-
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["before", "after"])]
-    pub baseline: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "after",
-        conflicts_with = "baseline"
-    )]
-    pub before: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "FILE",
-        requires = "before",
-        conflicts_with = "baseline"
-    )]
-    pub after: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
 pub struct SpawnArgs {
-    #[arg(long, value_name = "DIR")]
-    pub workspace: Option<String>,
-
-    /// Command and arguments to run (e.g., vim, htop, bash)
-    #[arg(
-        required = true,
-        num_args = 1..,
-        trailing_var_arg = true,
-        allow_hyphen_values = true
-    )]
-    pub command: Vec<String>,
-
-    /// Give this session a human-readable name
-    #[arg(short, long)]
+    /// Session name [default: `default` if free, else s1, s2, …]
+    #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Working directory for the spawned process [default: current directory]
+    /// Working directory [default: current directory]
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
 
-    /// Set an environment variable for the spawned process (repeatable)
+    /// Set an environment variable (repeatable)
     #[arg(long = "env", value_name = "K=V", value_parser = parse_env_pair)]
     pub env: Vec<(String, String)>,
 
     /// Start from a minimal environment (PATH, HOME, USER, LANG, LC_*, SHELL)
-    /// instead of the caller's full environment
     #[arg(long)]
     pub clean_env: bool,
 
-    /// Terminal type advertised to the spawned process [default: 256color]
-    ///
-    /// Controls what terminal capabilities the application sees.
-    /// Sets both TERM and COLORTERM environment variables appropriately.
-    #[arg(long, value_enum, default_value_t = XtermVariant::C256color)]
-    pub xterm: XtermVariant,
+    /// Terminal size
+    #[arg(long, value_name = "COLSxROWS", value_parser = parse_size, default_value = "80x24")]
+    pub size: (u16, u16),
 
-    /// Terminal size as COLSxROWS (e.g. 120x60) [default: 80x24]
-    #[arg(long, value_name = "COLSxROWS", value_parser = parse_geometry)]
-    pub geometry: Option<(u16, u16)>,
+    /// Terminal type advertised to the program (sets TERM and COLORTERM)
+    #[arg(long, value_enum, default_value_t = TermVariant::C256color)]
+    pub term: TermVariant,
+
+    /// Command and arguments, after `--`
+    #[arg(last = true, required = true, num_args = 1.., value_name = "CMD")]
+    pub command: Vec<String>,
 }
 
 /// Parse a `K=V` environment assignment.
@@ -283,35 +197,30 @@ fn parse_env_pair(s: &str) -> Result<(String, String), String> {
     }
 }
 
-/// Parse a geometry string like "120x60" into (cols, rows).
-fn parse_geometry(s: &str) -> Result<(u16, u16), String> {
-    let parts: Vec<&str> = s.split('x').collect();
-    if parts.len() != 2 {
-        return Err(format!(
-            "expected COLSxROWS format (e.g. 120x60), got '{s}'"
-        ));
-    }
-    let cols: u16 = parts[0]
-        .parse()
-        .map_err(|_| format!("invalid columns: '{}'", parts[0]))?;
-    let rows: u16 = parts[1]
-        .parse()
-        .map_err(|_| format!("invalid rows: '{}'", parts[1]))?;
-    if cols == 0 || rows == 0 {
-        return Err("columns and rows must be greater than 0".to_string());
-    }
-    if cols > 500 {
-        return Err(format!("columns too large: {cols} (max 500)"));
-    }
-    if rows > 500 {
-        return Err(format!("rows too large: {rows} (max 500)"));
-    }
-    Ok((cols, rows))
+/// Parse `COLSxROWS` (e.g. `120x40`); each dimension 1..=500.
+pub fn parse_size(s: &str) -> Result<(u16, u16), String> {
+    let (cols, rows) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("expected COLSxROWS (e.g. 120x40), got '{s}'"))?;
+    Ok((parse_dim(cols, "columns")?, parse_dim(rows, "rows")?))
 }
 
-/// Xterm terminal type variants controlling TERM and COLORTERM env vars.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum XtermVariant {
+fn parse_dim(s: &str, what: &str) -> Result<u16, String> {
+    let n: u16 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {what}: '{s}'"))?;
+    if n == 0 || n > MAX_TERM_DIM {
+        return Err(format!(
+            "{what} must be between 1 and {MAX_TERM_DIM}, got {n}"
+        ));
+    }
+    Ok(n)
+}
+
+/// Terminal type variants controlling the TERM and COLORTERM env vars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TermVariant {
     /// No color (TERM=xterm-mono)
     Mono,
     /// 8 colors (TERM=xterm)
@@ -326,7 +235,7 @@ pub enum XtermVariant {
     Direct,
 }
 
-impl XtermVariant {
+impl TermVariant {
     /// TERM environment variable value for this variant.
     pub fn term_value(self) -> &'static str {
         match self {
@@ -348,88 +257,115 @@ impl XtermVariant {
 }
 
 #[derive(Debug, clap::Args)]
-pub struct KillArgs {
-    /// Target session by name or ID [default: default]
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
+pub struct CloseArgs {
+    /// Session to close (name or id) [default: -s, else the implicit session]
+    #[arg(value_name = "NAME")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct SnapshotArgs {
-    #[arg(long, value_name = "DIR")]
-    pub workspace: Option<String>,
+    /// Output format [default: ansi on a terminal, text when piped, json with --json]
+    #[arg(long, value_enum)]
+    pub format: Option<SnapshotFormat>,
 
-    /// Output format: 'ansi' for terminal display, 'json' for LLM/agent consumption
-    #[arg(short, long, value_enum, default_value_t = SnapshotFormat::Ansi)]
-    pub format: SnapshotFormat,
-
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
-
-    /// Features to include in output (comma-separated: text, style, color)
-    ///
-    /// Controls what data is included — use a subset to reduce token usage for LLM agents.
-    /// Examples: 'text' (plain text only), 'text,color' (text + colors), 'text,style,color' (all)
+    /// Style data to include (text is always included)
     #[arg(
-        long = "render",
+        long,
+        value_enum,
+        value_delimiter = ',',
         default_value = "text,style,color",
         value_name = "FEATURES"
     )]
-    pub render: String,
+    pub render: Vec<RenderFeature>,
 
-    /// Block until content_hash differs from this value
-    #[arg(long, value_name = "HASH")]
-    pub await_change: Option<u64>,
+    /// Detect interactive elements (refs @e1, @e2, … for `click`)
+    #[arg(long)]
+    pub elements: bool,
 
-    /// Wait for screen to stabilize for this many ms before returning
-    #[arg(long, default_value_t = 0, value_name = "MS")]
-    pub settle: u64,
+    /// Only rows A:B (half-open, negatives count from the end, e.g. -5:)
+    #[arg(long, value_name = "A:B", value_parser = RowRange::parse, allow_hyphen_values = true)]
+    pub rows: Option<RowRange>,
 
-    /// Total timeout in milliseconds for await-change and settle combined (default: 30s)
-    #[arg(short, long, default_value_t = 30000)]
-    pub timeout: u64,
+    /// Prefix each row with its number
+    #[arg(short = 'n', long)]
+    pub line_numbers: bool,
+
+    /// Omit the header line
+    #[arg(long)]
+    pub no_header: bool,
+
+    /// Also save the JSON snapshot (to PATH, or under $XDG_STATE_HOME/agent-terminal/snapshots)
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub save: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum SnapshotFormat {
-    /// ANSI-escaped text output — renders with color/style in a terminal (default)
-    Ansi,
-    /// Structured JSON with a 'rows' array — designed for LLM/agent consumption
+impl SnapshotArgs {
+    pub fn render_features(&self) -> RenderFeatures {
+        self.render.iter().copied().collect()
+    }
+}
+
+/// `diff` output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum DiffFormat {
+    /// Unified-diff-like text
+    #[default]
+    Text,
+    /// JSON
     Json,
 }
 
 #[derive(Debug, clap::Args)]
-pub struct TypeArgs {
-    /// Text to type
-    pub text: String,
+pub struct DiffArgs {
+    /// Compare the current screen with a saved JSON snapshot
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["before", "after"])]
+    pub against: Option<String>,
 
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
+    /// Saved JSON snapshot to compare from (with --after; no daemon needed)
+    #[arg(long, value_name = "FILE", requires = "after")]
+    pub before: Option<String>,
+
+    /// Saved JSON snapshot to compare to (with --before)
+    #[arg(long, value_name = "FILE", requires = "before")]
+    pub after: Option<String>,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = DiffFormat::Text)]
+    pub format: DiffFormat,
 }
 
 #[derive(Debug, clap::Args)]
-pub struct KeyArgs {
-    /// Key, combo, or sequence to send (e.g., Enter, Control+C, "Control+X m")
-    pub key: String,
+pub struct TypeArgs {
+    /// Text to type (several arguments are joined with one space)
+    #[arg(required = true, num_args = 1..)]
+    pub text: Vec<String>,
+}
 
-    /// Delay between keys in a sequence (milliseconds, max 10000)
-    #[arg(long, default_value_t = 0)]
+#[derive(Debug, clap::Args)]
+pub struct PressArgs {
+    /// Keys to press, in order (e.g. Enter, Control+C, "Control+X m")
+    #[arg(required = true, num_args = 1..)]
+    pub keys: Vec<String>,
+
+    /// Delay between keys in milliseconds (max 10000)
+    #[arg(long, default_value_t = 0, value_name = "MS")]
     pub delay: u32,
-
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct ClickArgs {
-    /// Row coordinate (0-indexed)
+    /// Row (0-indexed)
     pub row: u16,
 
-    /// Column coordinate (0-indexed)
+    /// Column (0-indexed)
     pub col: u16,
-
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -441,44 +377,38 @@ pub struct ScrollArgs {
     /// Number of lines to scroll
     #[arg(default_value_t = 1)]
     pub amount: u32,
-
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ScrollDirection {
-    Up,
-    Down,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct ResizeArgs {
-    /// Number of columns
-    pub cols: u16,
+    /// New size as COLSxROWS, or COLS ROWS
+    #[arg(required = true, num_args = 1..=2, value_name = "SIZE")]
+    pub size: Vec<String>,
+}
 
-    /// Number of rows
-    pub rows: u16,
-
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
+impl ResizeArgs {
+    /// `COLSxROWS` or `COLS ROWS`, each 1..=500.
+    pub fn dimensions(&self) -> Result<(u16, u16), String> {
+        match self.size.as_slice() {
+            [one] => parse_size(one),
+            [cols, rows] => Ok((parse_dim(cols, "columns")?, parse_dim(rows, "rows")?)),
+            _ => Err("expected COLSxROWS or COLS ROWS".to_string()),
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
-pub struct WaitForArgs {
-    /// Text or regex pattern to wait for
+pub struct WaitArgs {
+    /// Text (or regex with -r) to wait for
     pub pattern: String,
 
     /// Timeout in milliseconds
-    #[arg(short, long, default_value_t = 30000)]
+    #[arg(short, long, default_value_t = 30000, value_name = "MS")]
     pub timeout: u64,
 
-    /// Treat pattern as regex
+    /// Treat the pattern as a regex
     #[arg(short, long)]
     pub regex: bool,
-
-    #[arg(short, long, help = SESSION_HELP)]
-    pub session: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -488,270 +418,88 @@ pub struct CompletionsArgs {
     pub shell: clap_complete::Shell,
 }
 
-/// End-to-end example text for the `examples` command.
-pub const EXAMPLES_TEXT: &str = r#"End-to-end example: Run one deterministic shell session
-
-This example starts an interactive shell with an explicit prompt, runs one command,
-waits for the visible terminal change to settle, reads the result, and cleans up.
-
-# 1. Spawn a named shell session with a deterministic prompt
-agent-terminal spawn --name shell env PS1='agent-terminal> ' bash --noprofile --norc -i
-
-# 2. Wait for the shell prompt before sending input
-agent-terminal wait -s shell "agent-terminal> "
-
-# 3. Capture a baseline hash before triggering visible output
-HASH=$(agent-terminal snapshot -s shell --format json | jq -r '.content_hash')
-
-# 4. Type a command, then press Enter to run it
-agent-terminal type -s shell "printf 'hello from agent-terminal\n'"
-agent-terminal press -s shell Enter
-
-# 5. Wait for the screen to change and settle, then read terminal state
-agent-terminal snapshot -s shell --await-change "$HASH" --settle 100
-agent-terminal snapshot -s shell --format json            # Full JSON for agent
-agent-terminal snapshot -s shell                          # ANSI for human viewing
-
-# 6. Minimal-token snapshot (text only, no color/style) for LLM agents
-agent-terminal snapshot -s shell --format json --render text
-
-# 7. Clean up the session and stop the daemon when you are done
-agent-terminal kill -s shell
-agent-terminal stop
-
-Compatibility spellings: agent-terminal key ..., Ctrl+..., Alt+..., short arrows like Up, and agent-terminal wait-for ... still work.
-For new docs and scripts, prefer agent-terminal press with Control+..., Meta+..., Option+..., and Arrow... spellings.
-For simple text or regex polling, prefer agent-terminal wait.
-For advanced terminal-state synchronization, prefer agent-terminal snapshot --await-change ... --settle ... .
-"#;
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        Cli, Commands, DaemonArgs, DiffArgs, DiffCommands, DiffSnapshotArgs, EXAMPLES_TEXT,
-    };
-    use clap::{CommandFactory, Parser};
+    use super::*;
+    use clap::error::ErrorKind;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Cli {
+        let mut argv = vec!["agent-terminal"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    fn parse_err(args: &[&str]) -> clap::Error {
+        let mut argv = vec!["agent-terminal"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv).expect_err("should fail")
+    }
 
     #[test]
-    fn test_spawn_parses_hyphenated_args() {
-        let cli = Cli::parse_from(["agent-terminal", "spawn", "bash", "-c", "echo hello"]);
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 
+    #[test]
+    fn global_flags_work_before_and_after_the_subcommand() {
+        let cli = parse(&["-s", "a", "--json", "ls"]);
+        assert_eq!(cli.session.as_deref(), Some("a"));
+        assert!(cli.json);
+        let cli = parse(&["snapshot", "--session", "b", "--pretty", "--instance", "w"]);
+        assert_eq!(cli.session.as_deref(), Some("b"));
+        assert!(cli.pretty);
+        assert_eq!(cli.instance.as_deref(), Some("w"));
+        let cli = parse(&["--instance", "w2", "daemon", "--foreground"]);
+        assert_eq!(cli.instance.as_deref(), Some("w2"));
+        assert!(matches!(
+            cli.command,
+            Commands::Daemon(DaemonArgs { foreground: true })
+        ));
+    }
+
+    #[test]
+    fn spawn_requires_double_dash() {
+        let cli = parse(&["spawn", "--name", "x", "--", "bash", "-c", "echo hi"]);
         match cli.command {
             Commands::Spawn(args) => {
-                assert_eq!(args.command, vec!["bash", "-c", "echo hello"]);
+                assert_eq!(args.command, ["bash", "-c", "echo hi"]);
+                assert_eq!(args.name.as_deref(), Some("x"));
+                assert_eq!(args.size, (80, 24));
+                assert_eq!(args.term, TermVariant::C256color);
             }
-            _ => panic!("Expected spawn command"),
+            other => panic!("{other:?}"),
         }
+        assert_eq!(
+            parse_err(&["spawn", "bash"]).kind(),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            parse_err(&["spawn", "--"]).kind(),
+            ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
-    fn test_snapshot_defaults_to_ansi_format() {
-        let cli = Cli::parse_from(["agent-terminal", "snapshot"]);
-
-        match cli.command {
-            Commands::Snapshot(args) => {
-                assert!(matches!(args.format, super::SnapshotFormat::Ansi));
-            }
-            _ => panic!("Expected snapshot command"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_json_format() {
-        let cli = Cli::parse_from(["agent-terminal", "snapshot", "--format", "json"]);
-
-        match cli.command {
-            Commands::Snapshot(args) => {
-                assert!(matches!(args.format, super::SnapshotFormat::Json));
-            }
-            _ => panic!("Expected snapshot command"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_default_render_is_full() {
-        let cli = Cli::parse_from(["agent-terminal", "snapshot"]);
-
-        match cli.command {
-            Commands::Snapshot(args) => {
-                assert_eq!(args.render, "text,style,color");
-            }
-            _ => panic!("Expected snapshot command"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_render_text_only() {
-        let cli = Cli::parse_from(["agent-terminal", "snapshot", "--render", "text"]);
-
-        match cli.command {
-            Commands::Snapshot(args) => {
-                assert_eq!(args.render, "text");
-            }
-            _ => panic!("Expected snapshot command"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_render_text_and_color() {
-        let cli = Cli::parse_from(["agent-terminal", "snapshot", "--render", "text,color"]);
-
-        match cli.command {
-            Commands::Snapshot(args) => {
-                assert_eq!(args.render, "text,color");
-            }
-            _ => panic!("Expected snapshot command"),
-        }
-    }
-
-    #[test]
-    fn diff_snapshot_parses_default_mode() {
-        let cli = Cli::try_parse_from(["agent-terminal", "diff", "snapshot"])
-            .expect("diff snapshot should parse");
-
-        match cli.command {
-            Commands::Diff(DiffArgs {
-                command:
-                    DiffCommands::Snapshot(DiffSnapshotArgs {
-                        session,
-                        workspace,
-                        baseline,
-                        before,
-                        after,
-                    }),
-            }) => {
-                assert_eq!(session, None);
-                assert_eq!(workspace, None);
-                assert_eq!(baseline, None);
-                assert_eq!(before, None);
-                assert_eq!(after, None);
-            }
-            _ => panic!("Expected diff snapshot command"),
-        }
-    }
-
-    #[test]
-    fn diff_snapshot_parses_workspace_and_baseline_flags() {
-        let cli = Cli::try_parse_from([
-            "agent-terminal",
-            "diff",
-            "snapshot",
-            "-s",
-            "editor",
-            "--workspace",
-            "/tmp/review",
-            "--baseline",
-            "/tmp/review/base.json",
-        ])
-        .expect("diff snapshot flags should parse");
-
-        match cli.command {
-            Commands::Diff(DiffArgs {
-                command:
-                    DiffCommands::Snapshot(DiffSnapshotArgs {
-                        session,
-                        workspace,
-                        baseline,
-                        before,
-                        after,
-                    }),
-            }) => {
-                assert_eq!(session.as_deref(), Some("editor"));
-                assert_eq!(workspace.as_deref(), Some("/tmp/review"));
-                assert_eq!(baseline.as_deref(), Some("/tmp/review/base.json"));
-                assert_eq!(before, None);
-                assert_eq!(after, None);
-            }
-            _ => panic!("Expected diff snapshot command"),
-        }
-    }
-
-    #[test]
-    fn diff_snapshot_rejects_before_without_after() {
-        let err = Cli::try_parse_from([
-            "agent-terminal",
-            "diff",
-            "snapshot",
-            "--before",
-            "/tmp/before.json",
-        ])
-        .expect_err("diff snapshot should reject --before without --after");
-
-        let err = err.to_string();
-        assert!(err.contains("--after"), "unexpected clap error: {err}");
-    }
-
-    #[test]
-    fn diff_snapshot_rejects_baseline_with_explicit_pair() {
-        let err = Cli::try_parse_from([
-            "agent-terminal",
-            "diff",
-            "snapshot",
-            "--baseline",
-            "/tmp/base.json",
-            "--before",
-            "/tmp/before.json",
-            "--after",
-            "/tmp/after.json",
-        ])
-        .expect_err("diff snapshot should reject mixing --baseline with --before/--after");
-
-        let err = err.to_string();
-        assert!(err.contains("--baseline"), "unexpected clap error: {err}");
-    }
-
-    #[test]
-    fn diff_snapshot_rejects_explicit_pair_with_session() {
-        let err = Cli::try_parse_from([
-            "agent-terminal",
-            "diff",
-            "snapshot",
-            "--before",
-            "/tmp/before.json",
-            "--after",
-            "/tmp/after.json",
-            "--session",
-            "editor",
-        ])
-        .expect_err("diff snapshot should reject explicit file pair with --session");
-
-        let err = err.to_string();
-        assert!(err.contains("--session"), "unexpected clap error: {err}");
-    }
-
-    #[test]
-    fn diff_snapshot_rejects_explicit_pair_with_workspace() {
-        let err = Cli::try_parse_from([
-            "agent-terminal",
-            "diff",
-            "snapshot",
-            "--before",
-            "/tmp/before.json",
-            "--after",
-            "/tmp/after.json",
-            "--workspace",
-            "/tmp/workspace",
-        ])
-        .expect_err("diff snapshot should reject explicit file pair with --workspace");
-
-        let err = err.to_string();
-        assert!(err.contains("--workspace"), "unexpected clap error: {err}");
-    }
-
-    #[test]
-    fn spawn_parses_env_and_clean_env() {
-        let cli = Cli::parse_from([
-            "agent-terminal",
+    fn spawn_size_term_env() {
+        let cli = parse(&[
             "spawn",
+            "--size",
+            "120x40",
+            "--term",
+            "direct",
             "--env",
             "FOO=a=b",
             "--env",
             "EMPTY=",
             "--clean-env",
+            "--",
             "sh",
         ]);
         match cli.command {
             Commands::Spawn(args) => {
+                assert_eq!(args.size, (120, 40));
+                assert_eq!(args.term, TermVariant::Direct);
                 assert_eq!(
                     args.env,
                     vec![
@@ -761,183 +509,161 @@ mod tests {
                 );
                 assert!(args.clean_env);
             }
-            other => panic!("expected spawn, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        assert!(Cli::try_parse_from(["agent-terminal", "spawn", "--env", "NOEQ", "sh"]).is_err());
-        assert!(Cli::try_parse_from(["agent-terminal", "spawn", "--env", "=v", "sh"]).is_err());
+        parse_err(&["spawn", "--size", "0x10", "--", "sh"]);
+        parse_err(&["spawn", "--size", "501x10", "--", "sh"]);
+        parse_err(&["spawn", "--env", "NOEQ", "--", "sh"]);
+        parse_err(&["spawn", "--workspace", "/tmp", "--", "sh"]);
+        parse_err(&["spawn", "--geometry", "80x24", "--", "sh"]);
     }
 
     #[test]
-    fn instance_is_a_global_flag() {
-        let cli = Cli::parse_from(["agent-terminal", "list-sessions", "--instance", "work"]);
-        assert_eq!(cli.instance.as_deref(), Some("work"));
-        let cli = Cli::parse_from([
-            "agent-terminal",
-            "--instance",
-            "w2",
-            "daemon",
-            "--foreground",
-        ]);
-        assert_eq!(cli.instance.as_deref(), Some("w2"));
+    fn size_parsing() {
+        assert_eq!(parse_size("80x24"), Ok((80, 24)));
+        assert_eq!(parse_size("500X500"), Ok((500, 500)));
+        assert!(parse_size("80").is_err());
+        assert!(parse_size("ax24").is_err());
+        assert!(parse_size("80x0").is_err());
+    }
+
+    #[test]
+    fn hidden_aliases_parse() {
+        assert!(matches!(parse(&["list-sessions"]).command, Commands::Ls));
+        assert!(matches!(parse(&["kill"]).command, Commands::Close(_)));
         assert!(matches!(
-            cli.command,
-            Commands::Daemon(DaemonArgs { foreground: true })
+            parse(&["key", "Enter"]).command,
+            Commands::Press(_)
         ));
-    }
-
-    #[test]
-    fn spawn_parses_workspace_override() {
-        let cli = Cli::try_parse_from([
-            "agent-terminal",
-            "spawn",
-            "--workspace",
-            "/tmp/workspace",
-            "bash",
-        ])
-        .expect("spawn workspace flag should parse");
-
-        match cli.command {
-            Commands::Spawn(args) => {
-                assert_eq!(args.workspace.as_deref(), Some("/tmp/workspace"));
-            }
-            _ => panic!("Expected spawn command"),
-        }
-    }
-
-    #[test]
-    fn wait_alias_parses_preferred_wait_command() {
-        let cli = Cli::try_parse_from(["agent-terminal", "wait", "Ready"])
-            .expect("wait should parse as the preferred simple sync verb");
-
-        match cli.command {
-            Commands::WaitFor(args) => {
-                assert_eq!(args.pattern, "Ready");
-                assert_eq!(args.timeout, 30000);
-                assert!(!args.regex);
-                assert_eq!(args.session, None);
-            }
-            _ => panic!("Expected wait-for command mapping"),
-        }
-    }
-
-    #[test]
-    fn wait_alias_keeps_wait_for_compatibility_alias() {
-        let cli = Cli::try_parse_from(["agent-terminal", "wait-for", "Ready"])
-            .expect("wait-for alias should remain supported");
-
-        match cli.command {
-            Commands::WaitFor(args) => {
-                assert_eq!(args.pattern, "Ready");
-                assert_eq!(args.timeout, 30000);
-                assert!(!args.regex);
-                assert_eq!(args.session, None);
-            }
-            _ => panic!("Expected wait-for command mapping"),
-        }
-    }
-
-    #[test]
-    fn wait_alias_supports_session_timeout_and_regex_on_preferred_command() {
-        let cli = Cli::try_parse_from([
-            "agent-terminal",
-            "wait",
-            "-s",
-            "editor",
-            "--timeout",
-            "5000",
-            "--regex",
-            "error|warning",
-        ])
-        .expect("wait should accept session targeting, timeout, and regex options");
-
-        match cli.command {
-            Commands::WaitFor(args) => {
-                assert_eq!(args.pattern, "error|warning");
-                assert_eq!(args.timeout, 5000);
-                assert!(args.regex);
-                assert_eq!(args.session.as_deref(), Some("editor"));
-            }
-            _ => panic!("Expected wait-for command mapping"),
-        }
-    }
-
-    #[test]
-    fn wait_help_teaches_simple_wait_and_advanced_snapshot_settle() {
-        let mut command = Cli::command();
-        let wait = command
-            .find_subcommand_mut("wait")
-            .expect("wait should be the canonical subcommand");
+        assert!(matches!(
+            parse(&["wait-for", "x"]).command,
+            Commands::Wait(_)
+        ));
         let mut help = Vec::new();
-        wait.write_long_help(&mut help)
-            .expect("wait help should render");
-        let help = String::from_utf8(help).expect("wait help should be valid UTF-8");
-
-        assert!(help.contains("agent-terminal wait 'Ready'"));
-        assert!(help.contains("agent-terminal wait-for 'Ready'"));
-        assert!(help.contains("snapshot --await-change"));
-        assert!(help.contains("--settle"));
-    }
-
-    #[test]
-    fn wait_examples_teach_wait_first_and_snapshot_settle_for_advanced_sync() {
-        assert!(EXAMPLES_TEXT.contains("agent-terminal wait -s shell \"agent-terminal> \""));
-        assert!(
-            EXAMPLES_TEXT.contains("For simple text or regex polling, prefer agent-terminal wait")
-        );
-        assert!(EXAMPLES_TEXT.contains("snapshot --await-change"));
-        assert!(EXAMPLES_TEXT.contains("--settle"));
-    }
-
-    #[test]
-    fn press_alias_parses_preferred_press_command() {
-        let cli = Cli::try_parse_from(["agent-terminal", "press", "Control+C"])
-            .expect("press should parse as the preferred key verb");
-
-        match cli.command {
-            Commands::Key(args) => {
-                assert_eq!(args.key, "Control+C");
-                assert_eq!(args.delay, 0);
-                assert_eq!(args.session, None);
-            }
-            _ => panic!("Expected key command"),
+        Cli::command().write_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+        assert!(!help.contains("aliases"), "{help}");
+        for hidden in [
+            "list-sessions",
+            "kill",
+            "wait-for",
+            "daemon",
+            "examples",
+            "key",
+        ] {
+            assert!(
+                !help
+                    .lines()
+                    .any(|l| l.trim_start().starts_with(&format!("{hidden} "))),
+                "{hidden} must not be in help:\n{help}"
+            );
         }
     }
 
     #[test]
-    fn press_alias_keeps_key_compatibility_alias() {
-        let cli = Cli::try_parse_from(["agent-terminal", "key", "Ctrl+C"])
-            .expect("key alias should remain supported");
-
-        match cli.command {
-            Commands::Key(args) => {
-                assert_eq!(args.key, "Ctrl+C");
-                assert_eq!(args.delay, 0);
-                assert_eq!(args.session, None);
-            }
-            _ => panic!("Expected key command"),
+    fn close_takes_a_positional_name() {
+        match parse(&["close", "web"]).command {
+            Commands::Close(args) => assert_eq!(args.name.as_deref(), Some("web")),
+            other => panic!("{other:?}"),
         }
     }
 
     #[test]
-    fn press_alias_supports_session_and_delay_on_preferred_command() {
-        let cli = Cli::try_parse_from([
-            "agent-terminal",
-            "press",
-            "-s",
-            "editor",
-            "--delay",
-            "50",
-            "ArrowUp",
+    fn resize_accepts_both_forms() {
+        let dims = |args: &[&str]| match parse(args).command {
+            Commands::Resize(r) => r.dimensions(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(dims(&["resize", "100x30"]), Ok((100, 30)));
+        assert_eq!(dims(&["resize", "100", "30"]), Ok((100, 30)));
+        assert!(dims(&["resize", "0", "30"]).is_err());
+        assert!(dims(&["resize", "100"]).is_err());
+    }
+
+    #[test]
+    fn snapshot_flags() {
+        match parse(&["snapshot"]).command {
+            Commands::Snapshot(args) => {
+                assert_eq!(args.format, None);
+                assert_eq!(args.render_features(), RenderFeatures::full());
+                assert_eq!(args.save, None);
+                assert!(!args.elements && !args.line_numbers && !args.no_header);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&[
+            "snapshot",
+            "--format",
+            "json",
+            "--render",
+            "text,color",
+            "--rows",
+            "-5:",
+            "-n",
+            "--no-header",
+            "--elements",
+            "--save",
         ])
-        .expect("press should accept session targeting and delay options");
-
-        match cli.command {
-            Commands::Key(args) => {
-                assert_eq!(args.key, "ArrowUp");
-                assert_eq!(args.delay, 50);
-                assert_eq!(args.session.as_deref(), Some("editor"));
+        .command
+        {
+            Commands::Snapshot(args) => {
+                assert_eq!(args.format, Some(SnapshotFormat::Json));
+                assert_eq!(args.render_features(), RenderFeatures::text_and_color());
+                assert_eq!(args.rows, Some(RowRange::parse("-5:").unwrap()));
+                assert!(args.line_numbers && args.no_header && args.elements);
+                assert_eq!(args.save.as_deref(), Some(""));
             }
-            _ => panic!("Expected key command"),
+            other => panic!("{other:?}"),
         }
+        match parse(&["snapshot", "--save=/tmp/x.json", "--render", "text"]).command {
+            Commands::Snapshot(args) => {
+                assert_eq!(args.save.as_deref(), Some("/tmp/x.json"));
+                assert_eq!(args.render_features(), RenderFeatures::text_only());
+            }
+            other => panic!("{other:?}"),
+        }
+        parse_err(&["snapshot", "--render", "bogus"]);
+        parse_err(&["snapshot", "--rows", "a:b"]);
+        for removed in ["--await-change=1", "--settle=1", "--workspace=/tmp"] {
+            parse_err(&["snapshot", removed]);
+        }
+    }
+
+    #[test]
+    fn diff_modes() {
+        match parse(&["diff"]).command {
+            Commands::Diff(args) => {
+                assert!(args.against.is_none() && args.before.is_none());
+                assert_eq!(args.format, DiffFormat::Text);
+            }
+            other => panic!("{other:?}"),
+        }
+        parse(&["diff", "--against", "a.json", "--format", "json"]);
+        parse(&["diff", "--before", "a.json", "--after", "b.json"]);
+        parse_err(&["diff", "--before", "a.json"]);
+        parse_err(&["diff", "--against", "a", "--before", "b", "--after", "c"]);
+    }
+
+    #[test]
+    fn type_and_press_take_several_words() {
+        match parse(&["type", "hello", "world"]).command {
+            Commands::Type(args) => assert_eq!(args.text, ["hello", "world"]),
+            other => panic!("{other:?}"),
+        }
+        match parse(&["press", "Tab", "Enter", "--delay", "5"]).command {
+            Commands::Press(args) => {
+                assert_eq!(args.keys, ["Tab", "Enter"]);
+                assert_eq!(args.delay, 5);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn examples_command_is_gone() {
+        assert_eq!(
+            parse_err(&["examples"]).kind(),
+            ErrorKind::InvalidSubcommand
+        );
     }
 }
