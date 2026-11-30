@@ -43,9 +43,9 @@ agent-terminal spawn --name "$SESSION_EDITOR" vi "$TEMP_FILE"
 echo "   Started: $SESSION_EDITOR (vi)"
 
 # Wait for all to be ready
-agent-terminal wait-for -s "$SESSION_SHELL" '$' -t 5000 || true
-agent-terminal wait-for -s "$SESSION_MONITOR" "load" -t 5000 || agent-terminal wait-for -s "$SESSION_MONITOR" "CPU" -t 5000 || true
-agent-terminal wait-for -s "$SESSION_EDITOR" "~" -t 5000 || true
+agent-terminal wait -s "$SESSION_SHELL" '$' -t 5000 || true
+agent-terminal wait -s "$SESSION_MONITOR" "load" -t 5000 || agent-terminal wait -s "$SESSION_MONITOR" "CPU" -t 5000 || true
+agent-terminal wait -s "$SESSION_EDITOR" "~" -t 5000 || true
 
 echo "   All sessions ready"
 
@@ -59,21 +59,21 @@ echo ""
 echo "3. Running command in shell session..."
 
 agent-terminal type -s "$SESSION_SHELL" 'echo "Hello from agent-terminal multi-session demo"'
-agent-terminal key -s "$SESSION_SHELL" Enter
+agent-terminal press -s "$SESSION_SHELL" Enter
 
 # Wait for command to complete
 sleep 0.5
-agent-terminal wait-for -s "$SESSION_SHELL" '$' -t 5000
+agent-terminal wait -s "$SESSION_SHELL" '$' -t 5000
 
 # Capture output
 echo "   Shell output:"
-agent-terminal snapshot -s "$SESSION_SHELL" --format text | tail -5
+agent-terminal snapshot -s "$SESSION_SHELL" --format ansi | tail -5
 
 # --- 4. Check monitor ---
 echo ""
 echo "4. Checking system monitor..."
 
-agent-terminal snapshot -s "$SESSION_MONITOR" --format text | head -10
+agent-terminal snapshot -s "$SESSION_MONITOR" --format ansi | head -10
 echo "   (truncated)"
 
 # --- 5. Write to editor ---
@@ -81,21 +81,21 @@ echo ""
 echo "5. Writing to editor..."
 
 # Enter insert mode
-agent-terminal key -s "$SESSION_EDITOR" i
+agent-terminal press -s "$SESSION_EDITOR" i
 
 # Type content
 agent-terminal type -s "$SESSION_EDITOR" "# Multi-session demo"
-agent-terminal key -s "$SESSION_EDITOR" Enter
+agent-terminal press -s "$SESSION_EDITOR" Enter
 agent-terminal type -s "$SESSION_EDITOR" "This file was created by agent-terminal"
-agent-terminal key -s "$SESSION_EDITOR" Enter
+agent-terminal press -s "$SESSION_EDITOR" Enter
 agent-terminal type -s "$SESSION_EDITOR" "Running $(date)"
 
 # Exit insert mode
-agent-terminal key -s "$SESSION_EDITOR" Escape
+agent-terminal press -s "$SESSION_EDITOR" Escape
 
 # Save (but don't quit yet)
 agent-terminal type -s "$SESSION_EDITOR" ":w"
-agent-terminal key -s "$SESSION_EDITOR" Enter
+agent-terminal press -s "$SESSION_EDITOR" Enter
 
 echo "   Content written to $TEMP_FILE"
 
@@ -104,20 +104,20 @@ echo ""
 echo "6. Running another shell command..."
 
 agent-terminal type -s "$SESSION_SHELL" "cat $TEMP_FILE"
-agent-terminal key -s "$SESSION_SHELL" Enter
+agent-terminal press -s "$SESSION_SHELL" Enter
 
 sleep 0.5
-agent-terminal wait-for -s "$SESSION_SHELL" '$' -t 5000
+agent-terminal wait -s "$SESSION_SHELL" '$' -t 5000
 
 echo "   File contents from shell:"
-agent-terminal snapshot -s "$SESSION_SHELL" --format text | grep -A5 "Multi-session" || true
+agent-terminal snapshot -s "$SESSION_SHELL" --format ansi | grep -A5 "Multi-session" || true
 
 # --- 7. Close editor ---
 echo ""
 echo "7. Closing editor..."
 
 agent-terminal type -s "$SESSION_EDITOR" ":q"
-agent-terminal key -s "$SESSION_EDITOR" Enter
+agent-terminal press -s "$SESSION_EDITOR" Enter
 
 sleep 0.5
 
@@ -125,7 +125,7 @@ sleep 0.5
 echo ""
 echo "8. Stopping monitor..."
 
-agent-terminal key -s "$SESSION_MONITOR" q
+agent-terminal press -s "$SESSION_MONITOR" q
 
 sleep 0.5
 
@@ -134,7 +134,7 @@ echo ""
 echo "9. Final shell command..."
 
 agent-terminal type -s "$SESSION_SHELL" "echo 'Demo complete!'"
-agent-terminal key -s "$SESSION_SHELL" Enter
+agent-terminal press -s "$SESSION_SHELL" Enter
 
 sleep 0.5
 

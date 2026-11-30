@@ -1,15 +1,28 @@
 # Key Input Reference
 
-Complete reference for key combinations supported by `agent-terminal key`.
+Complete reference for key combinations supported by `agent-terminal press`.
 
 ## Basic Usage
 
 ```bash
-agent-terminal key <key>                 # Send single key to default session
-agent-terminal key -s myapp <key>        # Send to specific session
-agent-terminal key "key1 key2 key3"      # Send key sequence (space-separated)
-agent-terminal key "key1 key2" --delay 50  # Sequence with 50ms delay between keys
+agent-terminal press <key>                 # Send single key to default session
+agent-terminal press -s myapp <key>        # Send to specific session
+agent-terminal press "key1 key2 key3"      # Send key sequence (space-separated)
+agent-terminal press "key1 key2" --delay 50  # Sequence with 50ms delay between keys
 ```
+
+`agent-terminal key` remains supported as a compatibility alias, but prefer `press` in new instructions.
+
+## Critical: Text Is Not A Key
+
+Use `type` for literal text and `press` for special keys.
+
+```bash
+agent-terminal type ":wq"
+agent-terminal press Enter
+```
+
+Do not try to send arbitrary strings with `press`.
 
 ## Named Keys
 
@@ -125,18 +138,18 @@ Send multiple keys in order with a single command. Keys are space-separated:
 
 ```bash
 # Emacs-style chords
-agent-terminal key "Ctrl+X Ctrl+S"       # Save file
-agent-terminal key "Ctrl+X Ctrl+C"       # Exit Emacs
-agent-terminal key "Ctrl+X m"            # Compose mail
+agent-terminal press "Control+X Control+S"       # Save file
+agent-terminal press "Control+X Control+C"       # Exit Emacs
+agent-terminal press "Control+X m"               # Compose mail
 
 # vim command sequences
-agent-terminal key "Escape : w q Enter"  # Save and quit
-agent-terminal key "Escape : q ! Enter"  # Quit without saving
-agent-terminal key "g g d G"             # Delete entire file
+agent-terminal press "Escape : w q Enter"  # Save and quit
+agent-terminal press "Escape : q ! Enter"  # Quit without saving
+agent-terminal press "g g d G"             # Delete entire file
 
 # Navigation sequences
-agent-terminal key "Tab Tab Enter"       # Tab twice then Enter
-agent-terminal key "Down Down Space"     # Move down twice and select
+agent-terminal press "Tab Tab Enter"       # Tab twice then Enter
+agent-terminal press "ArrowDown ArrowDown Space"     # Move down twice and select
 ```
 
 ### Inter-key Delay
@@ -144,8 +157,8 @@ agent-terminal key "Down Down Space"     # Move down twice and select
 Use `--delay` for TUIs that need time between keys:
 
 ```bash
-agent-terminal key "Tab Tab Enter" --delay 100   # 100ms between each key
-agent-terminal key "F9 Down Enter" --delay 50    # htop kill menu navigation
+agent-terminal press "Tab Tab Enter" --delay 100   # 100ms between each key
+agent-terminal press "F9 ArrowDown Enter" --delay 50    # htop kill menu navigation
 ```
 
 | Option | Description |
@@ -169,104 +182,104 @@ agent-terminal key "F9 Down Enter" --delay 50    # htop kill menu navigation
 ### Dialog/Whiptail
 
 ```bash
-agent-terminal key Tab       # Move between buttons
-agent-terminal key Enter     # Activate button
-agent-terminal key Space     # Toggle checkbox
-agent-terminal key Escape    # Cancel dialog
+agent-terminal press Tab       # Move between buttons
+agent-terminal press Enter     # Activate button
+agent-terminal press Space     # Toggle checkbox
+agent-terminal press Escape    # Cancel dialog
 ```
 
 ### Vim
 
 ```bash
-agent-terminal key i         # Insert mode (use agent-terminal type for text)
-agent-terminal key Escape    # Normal mode
-agent-terminal key Ctrl+C    # Also exits insert mode
+agent-terminal press i         # Insert mode (use agent-terminal type for text)
+agent-terminal press Escape    # Normal mode
+agent-terminal press Control+C    # Also exits insert mode
 agent-terminal type ":wq"    # Command (then Enter)
-agent-terminal key Enter
+agent-terminal press Enter
 
 # Using sequences for common operations
-agent-terminal key "Escape : w q Enter"     # Save and quit
-agent-terminal key "Escape : q ! Enter"     # Force quit
-agent-terminal key "Escape d d"             # Delete line
-agent-terminal key "Escape g g"             # Go to top
+agent-terminal press "Escape : w q Enter"     # Save and quit
+agent-terminal press "Escape : q ! Enter"     # Force quit
+agent-terminal press "Escape d d"             # Delete line
+agent-terminal press "Escape g g"             # Go to top
 ```
 
 ### Htop
 
 ```bash
-agent-terminal key F1        # Help
-agent-terminal key F2        # Setup
-agent-terminal key F5        # Tree view
-agent-terminal key F9        # Kill process
-agent-terminal key F10       # Quit
-agent-terminal key q         # Also quit
+agent-terminal press F1        # Help
+agent-terminal press F2        # Setup
+agent-terminal press F5        # Tree view
+agent-terminal press F9        # Kill process
+agent-terminal press F10       # Quit
+agent-terminal press q         # Also quit
 ```
 
 ### Less/More
 
 ```bash
-agent-terminal key Space     # Page down
-agent-terminal key b         # Page up
-agent-terminal key q         # Quit
-agent-terminal key /         # Search (then type pattern)
-agent-terminal key n         # Next match
-agent-terminal key N         # Previous match
+agent-terminal press Space     # Page down
+agent-terminal press b         # Page up
+agent-terminal press q         # Quit
+agent-terminal press /         # Search (then type pattern)
+agent-terminal press n         # Next match
+agent-terminal press N         # Previous match
 ```
 
 ### Nano
 
 ```bash
-agent-terminal key Ctrl+O    # Save
-agent-terminal key Ctrl+X    # Exit
-agent-terminal key Ctrl+K    # Cut line
-agent-terminal key Ctrl+U    # Paste
-agent-terminal key Ctrl+W    # Search
+agent-terminal press Control+O    # Save
+agent-terminal press Control+X    # Exit
+agent-terminal press Control+K    # Cut line
+agent-terminal press Control+U    # Paste
+agent-terminal press Control+W    # Search
 
 # Using sequences
-agent-terminal key "Ctrl+O Enter"    # Save with default filename
-agent-terminal key "Ctrl+X n"        # Exit without saving (answer 'n' to save prompt)
+agent-terminal press "Control+O Enter"    # Save with default filename
+agent-terminal press "Control+X n"        # Exit without saving (answer 'n' to save prompt)
 ```
 
 ### Tmux (default prefix)
 
 ```bash
-agent-terminal key Ctrl+B    # Prefix key
+agent-terminal press Control+B    # Prefix key
 # Then send the command key:
-agent-terminal key c         # New window
-agent-terminal key n         # Next window
-agent-terminal key p         # Previous window
-agent-terminal key d         # Detach
+agent-terminal press c         # New window
+agent-terminal press n         # Next window
+agent-terminal press p         # Previous window
+agent-terminal press d         # Detach
 
 # Using sequences for tmux commands
-agent-terminal key "Ctrl+B c"    # Prefix + new window
-agent-terminal key "Ctrl+B n"    # Prefix + next window
-agent-terminal key "Ctrl+B d"    # Prefix + detach
+agent-terminal press "Control+B c"    # Prefix + new window
+agent-terminal press "Control+B n"    # Prefix + next window
+agent-terminal press "Control+B d"    # Prefix + detach
 ```
 
 ### Readline/Bash
 
 ```bash
-agent-terminal key Ctrl+A    # Beginning of line
-agent-terminal key Ctrl+E    # End of line
-agent-terminal key Ctrl+U    # Clear line
-agent-terminal key Ctrl+R    # Reverse search
-agent-terminal key Ctrl+L    # Clear screen
-agent-terminal key Up        # Previous history
-agent-terminal key Down      # Next history
+agent-terminal press Control+A    # Beginning of line
+agent-terminal press Control+E    # End of line
+agent-terminal press Control+U    # Clear line
+agent-terminal press Control+R    # Reverse search
+agent-terminal press Control+L    # Clear screen
+agent-terminal press ArrowUp      # Previous history
+agent-terminal press ArrowDown    # Next history
 ```
 
 ## Case Sensitivity
 
 - Named keys are case-insensitive: `Enter`, `ENTER`, `enter` all work
 - Letter keys with Ctrl/Alt are case-insensitive: `Ctrl+c` = `Ctrl+C`
-- Plain letters: Use `agent-terminal type` for text, not `agent-terminal key`
+- Plain letters: Use `agent-terminal type` for text when you mean literal input, not `agent-terminal press`
 
 ## Escaping
 
 The `+` character is the modifier separator. To type a literal `+`:
 
 ```bash
-agent-terminal key Plus      # Sends the + character
+agent-terminal press Plus      # Sends the + character
 # Or use type for text:
 agent-terminal type "2+2"    # Types "2+2"
 ```
@@ -277,7 +290,7 @@ agent-terminal type "2+2"    # Types "2+2"
 
 ```bash
 # Check if it's a named key or text
-agent-terminal key Enter     # Named key
+agent-terminal press Enter     # Named key
 agent-terminal type "hello"  # Text input
 ```
 
@@ -288,7 +301,7 @@ Some apps intercept modifiers before the terminal sees them. Try:
 ```bash
 # Check raw terminal behavior
 agent-terminal spawn cat
-agent-terminal key Ctrl+C    # Should show ^C or exit
+agent-terminal press Control+C    # Should show ^C or exit
 ```
 
 ### Timing Issues
@@ -296,7 +309,7 @@ agent-terminal key Ctrl+C    # Should show ^C or exit
 Some TUIs need time to process input:
 
 ```bash
-agent-terminal key F9        # Opens menu
-agent-terminal wait-for "SIGTERM"  # Wait for menu
-agent-terminal key Enter     # Then select
+agent-terminal press F9        # Opens menu
+agent-terminal wait "SIGTERM"  # Wait for menu
+agent-terminal press Enter     # Then select
 ```

@@ -2,6 +2,8 @@
 
 agent-terminal automatically detects interactive UI elements in terminal applications. Elements provide **read-only context** to help agents understand UI structure.
 
+Prefer `--format json` and inspect `rows[]` alongside `elements[]`. Elements are useful, but row text is often the ground truth.
+
 ## Overview
 
 agent-terminal analyzes terminal screen content and detects:
@@ -152,9 +154,9 @@ The hash is computed from the visible screen text content. Use it to:
 - Avoid re-processing unchanged screens
 
 ```bash
-HASH1=$(agent-terminal snapshot | jq -r '.content_hash')
-agent-terminal key Tab
-HASH2=$(agent-terminal snapshot | jq -r '.content_hash')
+HASH1=$(agent-terminal snapshot --format json | jq -r '.content_hash')
+agent-terminal press Tab
+HASH2=$(agent-terminal snapshot --format json | jq -r '.content_hash')
 [ "$HASH1" != "$HASH2" ] && echo "Screen changed"
 ```
 
@@ -166,12 +168,12 @@ Elements tell you WHAT is on screen. Use keyboard to interact:
 
 ```bash
 # See what's on screen
-agent-terminal snapshot | jq '.elements[] | {kind, text, row, col, checked}'
+agent-terminal snapshot --format json | jq '.elements[] | {kind, text, row, col, checked}'
 
 # Navigate with keyboard
-agent-terminal key Tab    # Move between elements
-agent-terminal key Space  # Toggle checkboxes
-agent-terminal key Enter  # Activate buttons
+agent-terminal press Tab    # Move between elements
+agent-terminal press Space  # Toggle checkboxes
+agent-terminal press Enter  # Activate buttons
 ```
 
 ### 2. Check Confidence Levels
@@ -180,20 +182,20 @@ Higher confidence means more reliable detection:
 
 ```bash
 # Filter to high-confidence elements only
-agent-terminal snapshot | jq '.elements[] | select(.confidence >= 0.8)'
+agent-terminal snapshot --format json | jq '.elements[] | select(.confidence >= 0.8)'
 ```
 
 ### 3. Find Elements by Content or Position
 
 ```bash
 # Find element by text content
-agent-terminal snapshot | jq '.elements[] | select(.text | contains("Save"))'
+agent-terminal snapshot --format json | jq '.elements[] | select(.text | contains("Save"))'
 
 # Find element at specific position
-agent-terminal snapshot | jq '.elements[] | select(.row == 5 and .col == 10)'
+agent-terminal snapshot --format json | jq '.elements[] | select(.row == 5 and .col == 10)'
 
 # Get first toggle
-agent-terminal snapshot | jq '[.elements[] | select(.kind == "toggle")][0]'
+agent-terminal snapshot --format json | jq '[.elements[] | select(.kind == "toggle")][0]'
 ```
 
 ## Limitations
@@ -221,7 +223,7 @@ agent-terminal snapshot | jq '[.elements[] | select(.kind == "toggle")][0]'
 
 2. Look for inverse video (may show elements on button/input):
    ```bash
-   agent-terminal snapshot | jq '.elements[] | select(.confidence == 1.0)'
+   agent-terminal snapshot --format json | jq '.elements[] | select(.confidence == 1.0)'
    ```
 
 ### Wrong Element Kind
@@ -250,30 +252,29 @@ agent-terminal spawn --name $SESSION dialog --checklist "Options:" 15 50 4 \
     "opt3" "Feature C" on \
     "opt4" "Feature D" off
 
-sleep 0.5
-
 # 2. Analyze initial state
 echo "Initial state:"
-agent-terminal snapshot -s $SESSION | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
+SNAP=$(agent-terminal snapshot -s $SESSION --format json)
+echo "$SNAP" | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
 
 # 3. Find unchecked toggles
-UNCHECKED=$(agent-terminal snapshot -s $SESSION | jq '[.elements[] | select(.kind == "toggle" and .checked == false)] | length')
+UNCHECKED=$(echo "$SNAP" | jq '[.elements[] | select(.kind == "toggle" and .checked == false)] | length')
 echo "Unchecked toggles: $UNCHECKED"
 
+HASH=$(echo "$SNAP" | jq -r '.content_hash')
+
 # 4. Navigate and toggle opt2
-agent-terminal key -s $SESSION Down   # Move to opt2
-agent-terminal key -s $SESSION Space  # Toggle it
+agent-terminal press -s $SESSION ArrowDown   # Move to opt2
+agent-terminal press -s $SESSION Space       # Toggle it
 
 # 5. Verify change via content_hash
-HASH1=$(agent-terminal snapshot -s $SESSION | jq -r '.content_hash')
-echo "Hash after toggle: $HASH1"
+agent-terminal snapshot -s $SESSION --format json --await-change "$HASH" --settle 50 > /dev/null
 
 # 6. Confirm and check final state
-agent-terminal key -s $SESSION Enter
-sleep 0.3
+agent-terminal press -s $SESSION Enter
 
 echo "Final state:"
-agent-terminal snapshot -s $SESSION | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
+agent-terminal snapshot -s $SESSION --format json | jq '.elements[] | select(.kind == "toggle") | {text, checked}'
 
 # 7. Cleanup
 agent-terminal kill -s $SESSION

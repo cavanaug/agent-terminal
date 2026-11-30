@@ -18,8 +18,8 @@ agent-terminal spawn --name "$SESSION_NAME" vim "$FILE_PATH"
 
 # 2. Wait for vim to be ready (shows filename or new file indicator)
 FILENAME=$(basename "$FILE_PATH")
-agent-terminal wait-for -s "$SESSION_NAME" "$FILENAME" -t 10000 || \
-  agent-terminal wait-for -s "$SESSION_NAME" "VIM" -t 5000
+agent-terminal wait -s "$SESSION_NAME" "$FILENAME" -t 10000 || \
+  agent-terminal wait -s "$SESSION_NAME" "VIM" -t 5000
 
 echo "Vim ready"
 
@@ -28,13 +28,13 @@ if [ -n "$CONTENT" ]; then
   echo "Writing content..."
   
   # Enter insert mode
-  agent-terminal key -s "$SESSION_NAME" i
+  agent-terminal press -s "$SESSION_NAME" i
   
   # Type the content
   agent-terminal type -s "$SESSION_NAME" "$CONTENT"
   
   # Exit insert mode
-  agent-terminal key -s "$SESSION_NAME" Escape
+  agent-terminal press -s "$SESSION_NAME" Escape
   
   echo "Content written"
 fi
@@ -42,7 +42,7 @@ fi
 # 4. Save and quit
 echo "Saving and quitting..."
 agent-terminal type -s "$SESSION_NAME" ":wq"
-agent-terminal key -s "$SESSION_NAME" Enter
+agent-terminal press -s "$SESSION_NAME" Enter
 
 # 5. Wait briefly for vim to exit
 sleep 0.5
