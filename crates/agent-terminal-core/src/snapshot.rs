@@ -5,12 +5,11 @@
 //!
 //! # Snapshot Formats
 //!
-//! The daemon supports two output formats:
-//!
-//! | `--format` | Content | Use Case |
-//! |------------|---------|----------|
-//! | **ansi** | ANSI-escaped text (default) | Human-readable terminal output |
-//! | **json** | JSON with `rows` array | LLM/agent structured consumption |
+//! | `--format` | Content |
+//! |------------|---------|
+//! | **text** | header line + plain rows (default when piped) |
+//! | **ansi** | header line + SGR-minimized rows (default on a TTY) |
+//! | **json** | [`ScreenSnapshot`], schema 1 |
 //!
 //! The `--render` flag controls which data is included. It accepts a
 //! comma-separated list of features: `text`, `style`, `color`.
@@ -151,45 +150,73 @@ pub struct RowEntry {
     pub spans: Vec<SpanEntry>,
 }
 
-/// Complete screen state snapshot.
+/// Version of the JSON snapshot schema ([`ScreenSnapshot::schema`]).
+pub const SNAPSHOT_SCHEMA: u32 = 1;
+
+/// A JSON snapshot (`snapshot --format json`), schema 1.
+///
+/// ```json
+/// {"schema":1,"session":"sh","snapshot_id":7,"size":{"cols":80,"rows":24},
+///  "term":"xterm-256color","status":"running",
+///  "cursor":{"row":6,"col":0,"visible":true},"hash":"0123456789abcdef",
+///  "rows":[{"r":0,"t":"P>"}]}
+/// ```
+///
+/// Blank rows (no text, no spans) are omitted; `size.rows` is authoritative.
+/// `exit_code`/`signal` are present only once the process has exited, and
+/// `elements` only when requested (`--elements`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ScreenState {
+pub struct ScreenSnapshot {
+    /// Schema version ([`SNAPSHOT_SCHEMA`]).
+    pub schema: u32,
+    /// Session name.
+    pub session: String,
+    /// Daemon-wide snapshot counter.
     pub snapshot_id: u64,
     pub size: TerminalSize,
     /// TERM value for this session (e.g. "xterm-256color").
     pub term: String,
+    /// `running` or `exited`.
+    pub status: String,
+    /// Exit code once the process has exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Signal name once the process was killed by a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
     pub cursor: CursorState,
-    /// Screen as an array of row objects (`--format json`).
-    ///
-    /// Each row contains its index (`r`), plain text (`t`), and styled spans (`spans`).
-    /// This is the primary output field for LLM/agent consumption. Rows with no
-    /// styling omit the `spans` field; rows with entirely default text are still
-    /// included (with empty `t`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rows: Option<Vec<RowEntry>>,
-    /// Detected interactive UI elements.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Screen hash: 16 lowercase hex chars (see [`screen_hash`]).
+    pub hash: String,
+    /// Non-blank rows in order.
+    pub rows: Vec<RowEntry>,
+    /// Detected interactive elements (only with `--elements`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<Element>>,
-    /// Hash of screen content for change detection.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_hash: Option<u64>,
 }
 
-impl ScreenState {
-    pub fn empty(cols: u16, rows: u16) -> Self {
-        Self {
-            snapshot_id: 0,
-            size: TerminalSize { cols, rows },
-            term: "xterm-256color".to_string(),
-            cursor: CursorState {
-                row: 0,
-                col: 0,
-                visible: true,
-            },
-            rows: None,
-            elements: None,
-            content_hash: None,
+impl ScreenSnapshot {
+    /// Text of every row `0..size.rows` (missing rows are blank).
+    #[must_use]
+    pub fn row_texts(&self) -> Vec<&str> {
+        let mut texts = vec![""; self.size.rows as usize];
+        for row in &self.rows {
+            if let Some(slot) = texts.get_mut(row.r as usize) {
+                *slot = row.t.as_str();
+            }
         }
+        texts
+    }
+
+    /// Style spans of every row `0..size.rows` (missing rows have none).
+    #[must_use]
+    pub fn row_spans(&self) -> Vec<&[SpanEntry]> {
+        let mut spans: Vec<&[SpanEntry]> = vec![&[]; self.size.rows as usize];
+        for row in &self.rows {
+            if let Some(slot) = spans.get_mut(row.r as usize) {
+                *slot = row.spans.as_slice();
+            }
+        }
+        spans
     }
 }
 
@@ -466,43 +493,34 @@ mod tests {
         assert_eq!(row, row2);
     }
 
-    // ========================================================================
-    // ScreenState rows field tests
-    // ========================================================================
-
     #[test]
-    fn screen_state_empty_has_no_rows() {
-        let s = ScreenState::empty(80, 24);
-        assert!(s.rows.is_none());
-    }
-
-    #[test]
-    fn screen_state_with_rows_serializes() {
-        let mut s = ScreenState::empty(80, 24);
-        s.rows = Some(vec![
-            RowEntry {
+    fn screen_snapshot_serializes_schema_1_without_optional_fields() {
+        let snap = ScreenSnapshot {
+            schema: SNAPSHOT_SCHEMA,
+            session: "sh".into(),
+            snapshot_id: 7,
+            size: TerminalSize { cols: 80, rows: 24 },
+            term: "xterm-256color".into(),
+            status: "running".into(),
+            exit_code: None,
+            signal: None,
+            cursor: cursor(6, 0, true),
+            hash: "0123456789abcdef".into(),
+            rows: vec![RowEntry {
                 r: 0,
-                t: "line one".into(),
+                t: "P>".into(),
                 spans: vec![],
-            },
-            RowEntry {
-                r: 1,
-                t: "line two".into(),
-                spans: vec![],
-            },
-        ]);
-        let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"rows\""));
-        assert!(json.contains("\"line one\""));
-        assert!(json.contains("\"line two\""));
-    }
-
-    #[test]
-    fn screen_state_rows_none_omitted() {
-        let s = ScreenState::empty(80, 24);
-        let json = serde_json::to_string(&s).unwrap();
-        // "rows" appears inside "size":{"cols":80,"rows":24} — that is expected.
-        // What must be absent is the top-level "rows" array field (i.e. "rows":[...]).
-        assert!(!json.contains("\"rows\":["), "rows: None should be omitted");
+            }],
+            elements: None,
+        };
+        let json = serde_json::to_string(&snap).unwrap();
+        assert_eq!(
+            json,
+            r#"{"schema":1,"session":"sh","snapshot_id":7,"size":{"cols":80,"rows":24},"term":"xterm-256color","status":"running","cursor":{"row":6,"col":0,"visible":true},"hash":"0123456789abcdef","rows":[{"r":0,"t":"P>"}]}"#
+        );
+        let back: ScreenSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, snap);
+        assert_eq!(back.row_texts()[0], "P>");
+        assert_eq!(back.row_texts()[23], "");
     }
 }

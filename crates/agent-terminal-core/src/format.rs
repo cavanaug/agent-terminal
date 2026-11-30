@@ -144,6 +144,34 @@ impl RenderFeatures {
     }
 }
 
+/// One `--render` feature (`--render text,style,color`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
+pub enum RenderFeature {
+    /// Plain text (always included)
+    Text,
+    /// Text attributes: bold, italic, dim, underline, inverse
+    Style,
+    /// Foreground and background colours
+    Color,
+}
+
+impl FromIterator<RenderFeature> for RenderFeatures {
+    /// Collect features; `text` is always enabled.
+    fn from_iter<I: IntoIterator<Item = RenderFeature>>(iter: I) -> Self {
+        let mut features = Self::text_only();
+        for feature in iter {
+            match feature {
+                RenderFeature::Text => {}
+                RenderFeature::Style => features.style = true,
+                RenderFeature::Color => features.color = true,
+            }
+        }
+        features
+    }
+}
+
 // ── Colours ───────────────────────────────────────────────────────────────────
 
 /// JSON form of a colour for `rows[].spans[].s.fg/bg`: index or `"#rrggbb"`.

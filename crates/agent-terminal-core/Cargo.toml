@@ -5,9 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "Core types and logic for agent-terminal"
 
+[features]
+# Derive `clap::ValueEnum` for enums the CLI exposes as option values.
+clap = ["dep:clap"]
+
 [dependencies]
+clap = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+similar = "3"
 unicode-width = { workspace = true }
 
 [dev-dependencies]
