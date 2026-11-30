@@ -115,6 +115,24 @@ impl Drop for Sandbox {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }
+        if std::thread::panicking() {
+            // Leave a trail for CI: the daemon's own log usually explains it.
+            for entry in fs::read_dir(self.root.join("run"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "log") {
+                    let log = fs::read(&path).unwrap_or_default();
+                    eprintln!(
+                        "--- {} ---\n{}",
+                        path.display(),
+                        String::from_utf8_lossy(&log)
+                    );
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }

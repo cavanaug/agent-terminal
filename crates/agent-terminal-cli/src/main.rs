@@ -181,7 +181,16 @@ fn run_daemon(paths: &RuntimePaths, foreground: bool) -> i32 {
         init_logging(LogTarget::Stderr, "info");
     } else {
         match open_daemon_log(paths) {
-            Ok(file) => init_logging(LogTarget::File(file), "info"),
+            Ok(file) => {
+                // Panics and anything else written to stderr land in the log
+                // too (the auto-started daemon's stderr is /dev/null).
+                if let Ok(dup) = file.try_clone() {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: dup2 onto our own stderr; `dup` stays valid for the call.
+                    unsafe { libc::dup2(dup.as_raw_fd(), libc::STDERR_FILENO) };
+                }
+                init_logging(LogTarget::File(file), "info")
+            }
             Err(e) => eprintln!("Warning: cannot open log {}: {}", paths.log.display(), e),
         }
     }
