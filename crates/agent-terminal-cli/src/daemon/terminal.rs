@@ -38,7 +38,7 @@ impl TerminalEmulator {
     /// Get the terminal size (cols, rows).
     ///
     /// Used in tests to verify resize operations.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn size(&self) -> (u16, u16) {
         let (rows, cols) = self.parser.screen().size();
         (cols, rows)
@@ -69,12 +69,14 @@ impl TerminalEmulator {
     /// Returns None if position is out of bounds.
     ///
     /// Used in tests to verify ANSI attribute parsing (colors, bold, underline).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn cell(&self, row: u16, col: u16) -> Option<&vt100::Cell> {
         self.parser.screen().cell(row, col)
     }
 
-    /// Get the plain text content of the screen.
+    /// The plain screen text with rows trimmed (tests; matching uses
+    /// [`TerminalEmulator::screen_text`]).
+    #[cfg(test)]
     pub fn get_text(&self) -> String {
         self.parser.screen().contents()
     }
@@ -106,7 +108,7 @@ impl TerminalEmulator {
     /// Returns `None` if the row is out of bounds.
     ///
     /// Used in tests to verify line content after cursor movement and newlines.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_line(&self, row: u16) -> Option<String> {
         let (_, cols) = self.parser.screen().size();
         // rows(start_col, width) returns iterator over all rows with column subset
