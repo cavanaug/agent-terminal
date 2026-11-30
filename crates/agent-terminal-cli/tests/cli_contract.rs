@@ -512,7 +512,8 @@ fn diff_live_against_and_offline() {
 
     sb.ok(&["type", "-s", "d", "hello"]);
     sb.ok(&["press", "-s", "d", "Enter"]);
-    sb.wait_text("d", "hello\nhello");
+    // Rows are matched untrimmed: allow the padding before the newline.
+    sb.ok(&["wait", "-s", "d", "-t", "10000", "-r", r"hello *\nhello"]);
     let live = sb.ok(&["diff", "-s", "d"]);
     assert!(live.starts_with("@@ -0,"), "{live}");
     assert!(live.contains("\n+hello\n"), "{live}");
@@ -538,7 +539,7 @@ fn diff_live_against_and_offline() {
 
     // --against left the live baseline alone: still nothing new since last.
     assert_eq!(sb.ok(&["type", "-s", "d", "x"]), "");
-    sb.wait_text("d", "hello\nx");
+    sb.ok(&["wait", "-s", "d", "-t", "10000", "-r", r"hello *\nx"]);
     let live = sb.ok(&["diff", "-s", "d"]);
     assert!(live.contains("\n+x\n"), "{live}");
     assert!(

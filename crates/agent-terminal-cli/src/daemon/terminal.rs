@@ -79,6 +79,28 @@ impl TerminalEmulator {
         self.parser.screen().contents()
     }
 
+    /// The screen as text for matching (`wait`, `--until`): every row at full
+    /// width, trailing spaces kept (so `'P> '` matches a prompt), rows
+    /// joined with `\n`. Wide characters appear once.
+    pub fn screen_text(&self) -> String {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let mut out = String::with_capacity(usize::from(rows) * (usize::from(cols) + 1));
+        for row in 0..rows {
+            if row > 0 {
+                out.push('\n');
+            }
+            for col in 0..cols {
+                match screen.cell(row, col) {
+                    Some(cell) if cell.is_wide_continuation() => {}
+                    Some(cell) if cell.has_contents() => out.push_str(cell.contents()),
+                    _ => out.push(' '),
+                }
+            }
+        }
+        out
+    }
+
     /// Get the text content of a single row.
     ///
     /// Returns `None` if the row is out of bounds.
@@ -153,6 +175,14 @@ impl ScreenGrid for TerminalEmulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_text_keeps_trailing_spaces_and_wide_chars_once() {
+        let mut term = TerminalEmulator::new(TermSize { cols: 6, rows: 2 });
+        term.feed("P> \r\n日x".as_bytes());
+        assert_eq!(term.screen_text(), "P>    \n日x   ");
+        assert!(term.screen_text().contains("P> "));
+    }
 
     #[test]
     fn test_feed_plain_text() {

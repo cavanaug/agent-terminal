@@ -695,7 +695,7 @@ impl Session {
     /// The current screen hash and, when `with_text`, the screen text, read
     /// under one lock.
     pub fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
-        self.with_screen(|t| (screen_hash(t), with_text.then(|| t.get_text())))
+        self.with_screen(|t| (screen_hash(t), with_text.then(|| t.screen_text())))
     }
 
     /// The `nth` (1-based) occurrence of `needle` on the current screen.
