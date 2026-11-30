@@ -4,8 +4,9 @@ name: Release
 # CHANGELOG.md, commit, then push a tag `vX.Y.Z`. A tag with a suffix
 # (`v1.2.0-rc.1`) becomes a GitHub pre-release and skips Homebrew.
 #
-# workflow_dispatch rebuilds an existing tag; with `publish: false` it only
-# builds and uploads the artifacts to the run (a dry run).
+# workflow_dispatch with `publish: true` (re)publishes an existing tag. With
+# `publish: false` (a dry run) `tag` may be any ref, e.g. `main`; everything is
+# built and kept as run artifacts, nothing is published.
 
 on:
   push:
@@ -13,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release (e.g. v0.3.0)"
+        description: "Tag to publish (e.g. v0.3.0), or any ref for a dry run"
         required: true
       publish:
         description: "Create the GitHub Release and update Homebrew"
@@ -45,9 +46,16 @@ jobs:
           ref: ${{ env.TAG }}
       - name: Check tag, Cargo.toml and CHANGELOG.md agree
         id: meta
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
-          scripts/release.sh check-tag "$TAG"
           version="$(scripts/release.sh version)"
+          if [ "$PUBLISH" = true ]; then
+            scripts/release.sh check-tag "$TAG"
+          else
+            echo "Dry run of '$TAG'"
+            scripts/release.sh check-tag "v$version"
+          fi
           prerelease=false
           case "$version" in *-*) prerelease=true ;; esac
           {

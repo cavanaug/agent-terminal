@@ -32,12 +32,13 @@ does not update Homebrew.
 
 ## Re-running and dry runs
 
-Actions → Release → *Run workflow*, with `tag` set to an existing tag:
+Actions → Release → *Run workflow*:
 
-- `publish: false` (default) builds everything and keeps the tarballs as run
-  artifacts only.
-- `publish: true` re-uploads the assets to that tag's release (`--clobber`)
-  and updates Homebrew.
+- `publish: false` (default) is a dry run: `tag` can be any ref (e.g.
+  `main`). Everything is built and kept as run artifacts; nothing is
+  published.
+- `publish: true` with an existing tag (re)creates that release, re-uploading
+  the assets (`--clobber`), and updates Homebrew.
 
 ## One-time setup
 
