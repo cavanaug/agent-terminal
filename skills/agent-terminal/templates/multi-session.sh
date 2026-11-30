@@ -34,7 +34,7 @@ agent-terminal send -s "$ED" ':w<CR>' --until-change --settle 100
 
 echo "3. Read it back from the shell"
 agent-terminal send -s "$SH" "cat $FILE<CR>" --until 'written by agent-terminal' --settle 100
-agent-terminal snapshot -s "$SH" --format text --no-header --rows -6:
+agent-terminal snapshot -s "$SH" --format text --no-header --rows 0:4
 
 echo "4. Glance at the monitor"
 agent-terminal snapshot -s "$MON" --format text --no-header --rows 0:5

@@ -178,10 +178,10 @@ agent-terminal snapshot -s nvim --format text --rows 20:35 -n
 
 ```bash
 agent-terminal send -s nvim '24G' --until-change --settle 100
-agent-terminal snapshot -s nvim --format text --rows 20:35 -n
+agent-terminal snapshot -s nvim --format text --rows 20:35 -n   # also the diff baseline
 agent-terminal send -s nvim 'i' --until-change --settle 100
-agent-terminal snapshot -s nvim --format text --rows 20:35 -n
 agent-terminal diff -s nvim            # exactly what entering Insert mode changed
+agent-terminal snapshot -s nvim --format text --rows 20:35 -n
 agent-terminal press -s nvim Escape
 ```
 

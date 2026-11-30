@@ -149,8 +149,9 @@ Read the rows around what you changed rather than trusting status bars.
 ```bash
 agent-terminal snapshot -s app --format text --elements
 # … screen rows …
-# @e1 toggle 3,4 w=3 "[x]"
+# @e1 toggle 3,4 w=3 "[x]" checked
 # @e2 button 9,8 w=8 "[Cancel]"
+# @e3 button 9,20 w=6 "[Save]" focused
 agent-terminal click -s app @e2                    # click that element
 agent-terminal click -s app --text 'Save'          # or the first 'Save' on screen
 agent-terminal click -s app 9 12                   # or row 9, column 12 (0-indexed)
@@ -237,7 +238,8 @@ keep their final screen (`snapshot`, `wait --exit`, `diff` still work) until
 - **`SESSION_EXITED`** — the program has ended. `snapshot` shows the final
   screen and status; `close` it and `spawn` again.
 - **`PROTOCOL_MISMATCH`** — a daemon from another agent-terminal version is
-  running sessions. `agent-terminal stop` (kills them), then retry.
+  running sessions (a 0.2 daemon reports it even with none).
+  `agent-terminal stop` (kills them), then retry.
 - **`AMBIGUOUS_SESSION` / `NO_SESSION`** — pass `-s NAME`; `ls` lists sessions.
 - **Nothing happens after input** — check the screen (`snapshot`), check you
   targeted the right session, try `--delay 20` for slow apps.
@@ -260,4 +262,5 @@ prints one:
 - `agent-terminal/references/session-management` — sessions, instances, lifecycle
 - `agent-terminal/references/element-detection` — element heuristics
 - `agent-terminal-nvim` — Neovim-specific verification
-- Templates: `templates/*.sh` (vim, dialog, multi-session, elements)
+- Templates: `agent-terminal/templates/*.sh` (vim, dialog, multi-session,
+  elements), e.g. `agent-terminal skill agent-terminal/templates/vim-workflow.sh`
