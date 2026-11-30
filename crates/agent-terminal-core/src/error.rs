@@ -11,6 +11,10 @@ pub enum ErrorCode {
     CommandFailed,
     InvalidInput,
     InternalError,
+    Timeout,
+    SessionExited,
+    DaemonUnavailable,
+    ProtocolMismatch,
 }
 
 impl fmt::Display for ErrorCode {
@@ -20,6 +24,10 @@ impl fmt::Display for ErrorCode {
             ErrorCode::CommandFailed => write!(f, "COMMAND_FAILED"),
             ErrorCode::InvalidInput => write!(f, "INVALID_INPUT"),
             ErrorCode::InternalError => write!(f, "INTERNAL_ERROR"),
+            ErrorCode::Timeout => write!(f, "TIMEOUT"),
+            ErrorCode::SessionExited => write!(f, "SESSION_EXITED"),
+            ErrorCode::DaemonUnavailable => write!(f, "DAEMON_UNAVAILABLE"),
+            ErrorCode::ProtocolMismatch => write!(f, "PROTOCOL_MISMATCH"),
         }
     }
 }
@@ -163,6 +171,60 @@ impl ApiError {
         }
     }
 
+    /// An operation did not complete within its time budget.
+    pub fn timeout(message: impl Into<String>, suggestion: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::Timeout,
+            message: message.into(),
+            suggestion: Some(suggestion.into()),
+        }
+    }
+
+    /// The session's process has exited; the operation needs a running process.
+    pub fn session_exited(session: &str, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        let message = if detail.is_empty() {
+            format!("Session '{}' has exited", session)
+        } else {
+            format!("Session '{}' has exited: {}", session, detail)
+        };
+        Self {
+            code: ErrorCode::SessionExited,
+            message,
+            suggestion: Some(
+                "The final screen can still be read with 'agent-terminal snapshot'; spawn a new session to continue"
+                    .into(),
+            ),
+        }
+    }
+
+    /// The daemon could not be reached or started.
+    pub fn daemon_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::DaemonUnavailable,
+            message: message.into(),
+            suggestion: Some(
+                "Run 'agent-terminal daemon --foreground' to see why the daemon cannot start"
+                    .into(),
+            ),
+        }
+    }
+
+    /// The running daemon speaks a different protocol version.
+    pub fn protocol_mismatch(client: u32, daemon: u32, running_sessions: usize) -> Self {
+        Self {
+            code: ErrorCode::ProtocolMismatch,
+            message: format!(
+                "Daemon protocol version {} does not match client version {} and it has {} running session(s)",
+                daemon, client, running_sessions
+            ),
+            suggestion: Some(format!(
+                "run 'agent-terminal stop' (kills {} sessions)",
+                running_sessions
+            )),
+        }
+    }
+
     /// Create an error for PTY write failures.
     pub fn write_failed(error: &str) -> Self {
         Self {
@@ -285,6 +347,30 @@ mod tests {
         assert_has_suggestion(&err, "write_failed");
         assert!(err.message.contains("broken pipe"));
         assert!(err.suggestion.as_ref().unwrap().contains("list-sessions"));
+    }
+
+    #[test]
+    fn test_runtime_error_codes_serialize_screaming_snake() {
+        for (err, code) in [
+            (ApiError::timeout("t", "h"), "TIMEOUT"),
+            (ApiError::session_exited("s", "exit 0"), "SESSION_EXITED"),
+            (ApiError::daemon_unavailable("d"), "DAEMON_UNAVAILABLE"),
+            (ApiError::protocol_mismatch(1, 0, 2), "PROTOCOL_MISMATCH"),
+        ] {
+            assert_has_suggestion(&err, code);
+            let json = serde_json::to_string(&err).unwrap();
+            assert!(json.contains(code), "{json}");
+            assert!(format!("{err}").contains(code));
+        }
+    }
+
+    #[test]
+    fn test_protocol_mismatch_hint_counts_sessions() {
+        let err = ApiError::protocol_mismatch(1, 0, 3);
+        assert_eq!(
+            err.suggestion.as_deref(),
+            Some("run 'agent-terminal stop' (kills 3 sessions)")
+        );
     }
 
     #[test]
