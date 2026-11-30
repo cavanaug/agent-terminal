@@ -59,3 +59,19 @@ jobs:
       - run: cargo build --release
       - name: Test binary
         run: ./target/release/agent-terminal --version
+
+  roundtrip:
+    name: ANSI round-trip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Run tests/roundtrip.sh
+        run: AGENT_TERMINAL_BIN="$PWD/target/release/agent-terminal" bash tests/roundtrip.sh
+      - name: Shell completions
+        run: |
+          for shell in bash zsh fish; do
+            ./target/release/agent-terminal completions "$shell" > /dev/null
+          done

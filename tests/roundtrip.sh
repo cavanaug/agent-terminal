@@ -13,13 +13,14 @@
 #   5. Compare rows (text and style spans) between A and B
 #
 # Runs against an isolated runtime dir and daemon instance.
-# Requirements: bash, jq, perl, cargo
+# Requirements: bash, jq, perl, and cargo (unless AGENT_TERMINAL_BIN names a
+# prebuilt binary, e.g. AGENT_TERMINAL_BIN=target/release/agent-terminal).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 FIXTURE="$SCRIPT_DIR/fixtures/roundtrip.ansi"
-BIN="$PROJECT_DIR/target/debug/agent-terminal"
+BIN="${AGENT_TERMINAL_BIN:-${CARGO_TARGET_DIR:-$PROJECT_DIR/target}/debug/agent-terminal}"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-terminal-roundtrip.XXXXXX")"
 WORK_DIR="$TMP_ROOT/work"
 HOME_DIR="$TMP_ROOT/home"
@@ -81,9 +82,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-phase "Build debug binary"
-(cd "$PROJECT_DIR" && cargo build) || die "cargo build failed"
-[ -x "$BIN" ] || die "Missing debug binary: $BIN"
+if [ -z "${AGENT_TERMINAL_BIN:-}" ]; then
+    phase "Build debug binary"
+    (cd "$PROJECT_DIR" && cargo build) || die "cargo build failed"
+fi
+[ -x "$BIN" ] || die "Missing binary: $BIN"
+echo "Binary: $BIN ($("$BIN" --version))"
 
 phase "Check tracked ANSI fixture"
 [ -f "$FIXTURE" ] || die "Missing fixture: $FIXTURE"
