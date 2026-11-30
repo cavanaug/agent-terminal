@@ -130,8 +130,17 @@ enum Handshake {
     },
 }
 
-/// Hint for a pre-versioning daemon, which is never stopped automatically.
-pub const LEGACY_DAEMON_HINT: &str = "an older agent-terminal daemon is running; run `<old binary> stop` or `pkill -f 'agent-terminal daemon'`";
+/// Hint for a pre-versioning daemon that is not stopped automatically
+/// (it has running sessions, or it could not say how many).
+pub fn legacy_daemon_hint(running: Option<usize>) -> String {
+    let sessions = match running {
+        Some(n) => format!(" ({n} sessions)"),
+        None => String::new(),
+    };
+    format!(
+        "an older agent-terminal daemon is running{sessions}; run `agent-terminal stop` to stop it (this kills its sessions)"
+    )
+}
 
 /// `PROTOCOL_MISMATCH` for a daemon that predates `Hello`.
 fn legacy_daemon_error(paths: &RuntimePaths, running: Option<usize>) -> ApiError {
@@ -145,13 +154,21 @@ fn legacy_daemon_error(paths: &RuntimePaths, running: Option<usize>) -> ApiError
             "The daemon at {} is from an older agent-terminal release (it does not answer the version handshake){sessions}",
             paths.socket.display()
         ),
-        Some(LEGACY_DAEMON_HINT.to_string()),
+        Some(legacy_daemon_hint(running)),
     )
 }
+
+/// How many stale reply lines (left over from an earlier request) a request
+/// skips before giving up on the connection.
+const MAX_STALE_REPLIES: usize = 16;
 
 /// Client for communicating with the daemon.
 pub struct DaemonClient {
     stream: BufReader<UnixStream>,
+    /// Set once the connection's request/reply pairing can no longer be
+    /// trusted (a transport error or a timed-out request whose reply may
+    /// still arrive); the connection must then be discarded.
+    poisoned: bool,
 }
 
 impl DaemonClient {
@@ -180,6 +197,10 @@ impl DaemonClient {
         let mut client = Self::connect_or_start(paths, starter).await?;
         match client.handshake().await? {
             Handshake::Compatible => return Ok(client),
+            Handshake::Legacy { running: Some(0) } => {
+                info!("Replacing idle pre-versioning daemon");
+                client.replace_idle_daemon(paths).await?;
+            }
             Handshake::Legacy { running } => return Err(legacy_daemon_error(paths, running)),
             Handshake::Mismatch { protocol, running } if running > 0 => {
                 return Err(ApiError::protocol_mismatch(
@@ -212,7 +233,13 @@ impl DaemonClient {
     fn from_stream(stream: UnixStream) -> Self {
         Self {
             stream: BufReader::new(stream),
+            poisoned: false,
         }
+    }
+
+    /// Whether this connection must be dropped and a new one opened.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     async fn connect_or_start(
@@ -332,11 +359,28 @@ impl DaemonClient {
     }
 
     /// Send a request and return the raw response line.
+    ///
+    /// Reply lines carrying another request's id (a late reply to an
+    /// earlier, timed-out request) are skipped. A timeout or transport error
+    /// poisons the client.
     async fn request_raw(
         &mut self,
         request: Request,
         timeout: Duration,
     ) -> Result<String, ApiError> {
+        if self.poisoned {
+            return Err(ApiError::daemon_unavailable(
+                "Connection to daemon is no longer usable",
+            ));
+        }
+        let result = self.exchange(request, timeout).await;
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    async fn exchange(&mut self, request: Request, timeout: Duration) -> Result<String, ApiError> {
         let mut line = serde_json::to_string(&request)
             .map_err(|e| ApiError::internal(format!("Failed to serialize request: {e}")))?;
         line.push('\n');
@@ -351,26 +395,48 @@ impl DaemonClient {
             .await
             .map_err(lost)?;
 
-        let mut response_line = String::new();
-        let read = tokio::time::timeout(timeout, self.stream.read_line(&mut response_line))
-            .await
-            .map_err(|_| {
-                ApiError::timeout(
-                    format!(
-                        "No response from daemon within {}ms",
-                        timeout.as_millis()
-                    ),
-                    "The daemon may be overloaded or stuck; check its log or run 'agent-terminal stop'",
-                )
-            })?
-            .map_err(lost)?;
-        if read == 0 {
-            return Err(ApiError::daemon_unavailable(
-                "Daemon closed the connection unexpectedly",
-            ));
+        let deadline = tokio::time::Instant::now() + timeout;
+        for _ in 0..=MAX_STALE_REPLIES {
+            let mut response_line = String::new();
+            let read = tokio::time::timeout_at(deadline, self.stream.read_line(&mut response_line))
+                .await
+                .map_err(|_| {
+                    ApiError::timeout(
+                        format!(
+                            "No response from daemon within {}ms",
+                            timeout.as_millis()
+                        ),
+                        "The daemon may be overloaded or stuck; check its log or run 'agent-terminal stop'",
+                    )
+                })?
+                .map_err(lost)?;
+            if read == 0 {
+                return Err(ApiError::daemon_unavailable(
+                    "Daemon closed the connection unexpectedly",
+                ));
+            }
+            debug!("Received: {}", response_line.trim());
+            if is_reply_to(&response_line, &request.id) {
+                return Ok(response_line);
+            }
+            debug!("Skipping stale reply");
         }
-        debug!("Received: {}", response_line.trim());
-        Ok(response_line)
+        Err(ApiError::daemon_unavailable(
+            "Daemon sent too many replies to other requests",
+        ))
+    }
+}
+
+/// Whether `line` answers the request `id`. Replies without a usable id
+/// (unparseable JSON, or `"unknown"` for requests the daemon could not
+/// parse) are taken as answers, since nothing else could claim them.
+fn is_reply_to(line: &str, id: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(value) => match value.get("id").and_then(|v| v.as_str()) {
+            Some(reply_id) => reply_id == id || reply_id == "unknown",
+            None => true,
+        },
+        Err(_) => true,
     }
 }
 
@@ -576,7 +642,8 @@ mod tests {
     }
 
     /// A pre-versioning daemon: answers every line with `reply(action)` (raw
-    /// JSON) and records the actions it saw. Never removes its socket.
+    /// JSON, `{ID}` replaced by the request id) and records the actions it saw.
+    /// Removes its socket on `shutdown`.
     async fn legacy_daemon(
         paths: &RuntimePaths,
         reply: fn(&str) -> String,
@@ -584,6 +651,7 @@ mod tests {
         let listener = UnixListener::bind(&paths.socket).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
+        let socket = paths.socket.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut stream = BufReader::new(stream);
@@ -593,9 +661,14 @@ mod tests {
                     line.clear();
                     let action = value["command"]["action"].as_str().unwrap().to_string();
                     seen2.lock().unwrap().push(action.clone());
-                    let mut out = reply(&action);
+                    let id = value["id"].as_str().unwrap();
+                    let mut out = reply(&action).replace("{ID}", id);
                     out.push('\n');
                     stream.get_mut().write_all(out.as_bytes()).await.unwrap();
+                    if action == "shutdown" {
+                        let _ = std::fs::remove_file(&socket);
+                        return;
+                    }
                 }
             }
         });
@@ -620,7 +693,10 @@ mod tests {
             .err()
             .expect("legacy daemon must be refused");
         assert_eq!(err.code, ErrorCode::ProtocolMismatch);
-        assert_eq!(err.suggestion.as_deref(), Some(LEGACY_DAEMON_HINT));
+        assert_eq!(
+            err.suggestion.as_deref(),
+            Some("an older agent-terminal daemon is running; run `agent-terminal stop` to stop it (this kills its sessions)")
+        );
         assert!(
             err.message.contains("older agent-terminal release"),
             "{}",
@@ -635,7 +711,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = temp_paths(dir.path());
         let seen = legacy_daemon(&paths, |action| match action {
-            "list_sessions" => r#"{"id":"2","success":true,"data":{"type":"sessions","sessions":[{"id":"a","name":"x","command":["sh"],"created_at":"t"},{"id":"b","name":null,"command":["vim"],"created_at":"t"}]}}"#.to_string(),
+            "list_sessions" => r#"{"id":"{ID}","success":true,"data":{"type":"sessions","sessions":[{"id":"a","name":"x","command":["sh"],"created_at":"t"},{"id":"b","name":null,"command":["vim"],"created_at":"t"}]}}"#.to_string(),
             _ => r#"{"id":"unknown","success":false,"error":{"code":"INVALID_INPUT","message":"Invalid JSON request","suggestion":"x"}}"#.to_string(),
         })
         .await;
@@ -649,7 +725,10 @@ mod tests {
             "{}",
             err.message
         );
-        assert_eq!(err.suggestion.as_deref(), Some(LEGACY_DAEMON_HINT));
+        assert_eq!(
+            err.suggestion.as_deref(),
+            Some("an older agent-terminal daemon is running (2 sessions); run `agent-terminal stop` to stop it (this kills its sessions)")
+        );
         assert!(!seen.lock().unwrap().contains(&"shutdown".to_string()));
     }
 
@@ -690,5 +769,113 @@ mod tests {
         assert_eq!(err.code, ErrorCode::DaemonUnavailable);
         assert_eq!(*seen.lock().unwrap(), vec!["hello", "shutdown"]);
         assert_eq!(*started.lock().unwrap(), 1, "a new daemon was started");
+    }
+
+    #[tokio::test]
+    async fn idle_legacy_daemon_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let seen = legacy_daemon(&paths, |action| match action {
+            "list_sessions" => r#"{"id":"{ID}","success":true,"data":{"type":"sessions","sessions":[]}}"#.to_string(),
+            "shutdown" => r#"{"id":"{ID}","success":true,"data":{"type":"ok","message":"bye"}}"#.to_string(),
+            _ => r#"{"id":"unknown","success":false,"error":{"code":"INVALID_INPUT","message":"Invalid JSON request","suggestion":"x"}}"#.to_string(),
+        })
+        .await;
+        let started = Arc::new(Mutex::new(0));
+        let started2 = started.clone();
+        let starter = move |_: &RuntimePaths| {
+            *started2.lock().unwrap() += 1;
+            Err(std::io::Error::other("no real daemon in tests"))
+        };
+        let err = DaemonClient::connect_with(&paths, &starter)
+            .await
+            .err()
+            .expect("replacement start fails in test");
+        assert_eq!(err.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["hello", "list_sessions", "shutdown"]
+        );
+        assert_eq!(*started.lock().unwrap(), 1, "a new daemon was started");
+    }
+
+    /// A daemon that answers the first request only after `delay`, then
+    /// every later request immediately, echoing each request's id.
+    async fn slow_first_reply_daemon(paths: &RuntimePaths, delay: Duration) {
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: Request = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    if std::mem::take(&mut first) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let response = Response::success(
+                        req.id,
+                        ResponseData::Ok {
+                            message: "ok".into(),
+                        },
+                    );
+                    let mut out = serde_json::to_string(&response).unwrap();
+                    out.push('\n');
+                    let _ = stream.get_mut().write_all(out.as_bytes()).await;
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn timed_out_request_poisons_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        slow_first_reply_daemon(&paths, Duration::from_millis(300)).await;
+        let mut client = DaemonClient::connect_existing(&paths).await.unwrap();
+        let err = client
+            .request_with_timeout(
+                Request::new("slow", Command::ListSessions),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect_err("times out");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(client.is_poisoned());
+        let err = client
+            .request(Request::new("next", Command::ListSessions))
+            .await
+            .expect_err("poisoned client refuses requests");
+        assert_eq!(err.code, ErrorCode::DaemonUnavailable);
+    }
+
+    #[tokio::test]
+    async fn stale_replies_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        slow_first_reply_daemon(&paths, Duration::from_millis(200)).await;
+        let mut client = DaemonClient::connect_existing(&paths).await.unwrap();
+        // Bypass poisoning to simulate a late reply still in the socket.
+        let _ = client
+            .exchange(
+                Request::new("slow", Command::ListSessions),
+                Duration::from_millis(20),
+            )
+            .await;
+        let response = client
+            .request(Request::new("next", Command::ListSessions))
+            .await
+            .expect("reply");
+        assert_eq!(response.id, "next");
+        assert!(!client.is_poisoned());
+    }
+
+    #[test]
+    fn reply_matching() {
+        assert!(is_reply_to(r#"{"id":"a"}"#, "a"));
+        assert!(!is_reply_to(r#"{"id":"b"}"#, "a"));
+        assert!(is_reply_to(r#"{"id":"unknown"}"#, "a"));
+        assert!(is_reply_to("garbage", "a"));
     }
 }

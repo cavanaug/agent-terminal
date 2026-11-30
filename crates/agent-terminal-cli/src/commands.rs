@@ -86,11 +86,13 @@ impl<'a> Connection<'a> {
         Ok(self.client.as_mut().expect("connected above"))
     }
 
-    /// Send `command`; a lost connection is dropped so the next command
+    /// Send `command`; a lost or desynchronised connection (see
+    /// [`DaemonClient::is_poisoned`]) is dropped so the next command
     /// reconnects.
     async fn request(&mut self, command: Command) -> Result<ResponseData, ApiError> {
-        let result = request(self.client().await?, command).await;
-        if matches!(&result, Err(e) if e.code == ErrorCode::DaemonUnavailable) {
+        let client = self.client().await?;
+        let result = request(client, command).await;
+        if client.is_poisoned() {
             self.client = None;
         }
         result
