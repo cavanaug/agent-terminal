@@ -661,14 +661,29 @@ async fn wait_for_socket_removal(paths: &RuntimePaths) {
     }
 }
 
-/// Spawn options that take a value (`--name X` / `--name=X`).
-const SPAWN_VALUE_OPTIONS: [&str; 5] = ["--name", "--cwd", "--env", "--size", "--term"];
-/// Spawn flags without a value.
-const SPAWN_FLAGS: [&str; 1] = ["--clean-env"];
-/// Global options that take a value.
-const GLOBAL_VALUE_OPTIONS: [&str; 3] = ["-s", "--session", "--instance"];
-/// Global flags without a value.
-const GLOBAL_FLAGS: [&str; 2] = ["--json", "--pretty"];
+/// How an option of `spawn` or a global option is used, per clap's own
+/// definition: `Some(true)` takes a value, `Some(false)` is a flag, `None`
+/// is unknown.
+fn option_takes_value(name: &str, in_spawn: bool) -> Option<bool> {
+    let cli = Cli::command();
+    let spawn = cli.find_subcommand("spawn").expect("spawn subcommand");
+    let globals = cli.get_arguments();
+    let scoped = in_spawn
+        .then(|| spawn.get_arguments())
+        .into_iter()
+        .flatten();
+    let result = globals
+        .chain(scoped)
+        .find(|arg| match name.strip_prefix("--") {
+            Some(long) => arg.get_long() == Some(long),
+            None => {
+                let mut chars = name.strip_prefix('-').unwrap_or("").chars();
+                matches!((chars.next(), chars.next()), (Some(c), None) if arg.get_short() == Some(c))
+            }
+        })
+        .map(|arg| arg.get_action().takes_values());
+    result
+}
 
 /// If `argv` is a `spawn` whose command was not preceded by `--`, the
 /// `INVALID_INPUT` error to show instead of clap's, with the corrected
@@ -689,15 +704,11 @@ pub fn spawn_missing_separator(argv: &[String]) -> Option<ApiError> {
                 Some((name, _)) => (name, true),
                 None => (arg, false),
             };
-            let takes_value = GLOBAL_VALUE_OPTIONS.contains(&name)
-                || (in_spawn && SPAWN_VALUE_OPTIONS.contains(&name));
-            let is_flag = !inline_value
-                && (GLOBAL_FLAGS.contains(&name) || (in_spawn && SPAWN_FLAGS.contains(&name)));
-            i += match (takes_value, is_flag) {
-                (true, _) if inline_value => 1,
-                (true, _) => 2,
-                (false, true) => 1,
-                (false, false) => return None,
+            i += match option_takes_value(name, in_spawn) {
+                Some(true) if inline_value => 1,
+                Some(true) => 2,
+                Some(false) if !inline_value => 1,
+                _ => return None,
             };
             continue;
         }

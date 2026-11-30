@@ -93,16 +93,24 @@ fn usage_error(error: clap::Error, argv: &[String]) -> i32 {
     }
 }
 
-/// `--json` on the command line, or a truthy `AGENT_TERMINAL_JSON`.
+/// `--json` before any `--`, or `AGENT_TERMINAL_JSON` truthy by the same
+/// [`FalseyValueParser`](clap::builder::FalseyValueParser) rules clap applies
+/// to it, for a command line clap rejected.
 fn json_requested(argv: &[String]) -> bool {
-    let before_separator = argv.iter().take_while(|a| *a != "--");
-    before_separator.into_iter().any(|a| a == "--json")
-        || std::env::var("AGENT_TERMINAL_JSON").is_ok_and(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "false" | "no" | "off" | "n" | "f"
-            )
-        })
+    argv.iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
+        || std::env::var_os("AGENT_TERMINAL_JSON").is_some_and(|v| env_flag_is_set(&v))
+}
+
+/// Whether an env value turns a [`FalseyValueParser`](clap::builder::FalseyValueParser)
+/// flag on.
+fn env_flag_is_set(value: &std::ffi::OsStr) -> bool {
+    use clap::builder::{FalseyValueParser, TypedValueParser};
+    use clap::CommandFactory;
+    FalseyValueParser::new()
+        .parse_ref(&Cli::command(), None, value)
+        .unwrap_or(false)
 }
 
 enum LogTarget {
@@ -230,6 +238,38 @@ async fn sigterm() {
                 e
             );
             std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        std::iter::once("agent-terminal")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn json_requested_scans_argv_before_the_separator() {
+        assert!(json_requested(&argv(&["--json", "no-such-command"])));
+        assert!(json_requested(&argv(&["snapshot", "--bogus", "--json"])));
+        if std::env::var_os("AGENT_TERMINAL_JSON").is_none() {
+            assert!(!json_requested(&argv(&["snapshot", "--bogus"])));
+            assert!(!json_requested(&argv(&["spawn", "--", "x", "--json"])));
+        }
+    }
+
+    #[test]
+    fn env_flag_uses_clap_falsey_rules() {
+        for off in ["", "0", "false", "no", "off", "n", "f", "FALSE"] {
+            assert!(!env_flag_is_set(off.as_ref()), "{off:?}");
+        }
+        for on in ["1", "true", "yes", "anything"] {
+            assert!(env_flag_is_set(on.as_ref()), "{on:?}");
         }
     }
 }
