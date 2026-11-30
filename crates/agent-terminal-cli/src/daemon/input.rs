@@ -12,7 +12,6 @@
 //! → write) and the input invariants.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use agent_terminal_core::error::ApiError;
@@ -39,162 +38,71 @@ const SCROLL_FALLBACK_ROW: u16 = 12;
 
 /// The session-layer capabilities input dispatch needs.
 ///
-/// Narrow by design: only the four operations the five input intents require.
+/// Narrow by design: only the operations the five input intents require.
 /// Two adapters justify the seam — [`SessionManager`] in production, a fake in
 /// tests.
 pub trait InputSessionStore: Send + Sync {
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>>;
+    fn resolve_session(
+        &self,
+        requested: Option<&str>,
+    ) -> impl Future<Output = Result<SessionId, ApiError>> + Send;
 
-    fn write_to_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        data: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>>;
+    /// Write `chunks` atomically w.r.t. other clients' input; with a zero
+    /// `delay` they are sent as a single write.
+    fn write_input(
+        &self,
+        session_id: &SessionId,
+        chunks: Vec<Vec<u8>>,
+        delay: Duration,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
 
-    fn get_terminal_size<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<TermSize, ApiError>> + Send + 'a>>;
+    fn get_terminal_size(
+        &self,
+        session_id: &SessionId,
+    ) -> impl Future<Output = Result<TermSize, ApiError>> + Send;
 
-    fn get_application_cursor_mode<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + 'a>>;
+    fn get_application_cursor_mode(
+        &self,
+        session_id: &SessionId,
+    ) -> impl Future<Output = Result<bool, ApiError>> + Send;
 
-    fn resize_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
+    fn resize_session(
+        &self,
+        session_id: &SessionId,
         cols: u16,
         rows: u16,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>>;
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
 }
 
 impl InputSessionStore for SessionManager {
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::resolve_session(self, requested).await })
+    async fn resolve_session(&self, requested: Option<&str>) -> Result<SessionId, ApiError> {
+        self.resolve_id(requested)
     }
 
-    fn write_to_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        data: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::write_to_session(self, session_id, data).await })
+    async fn write_input(
+        &self,
+        session_id: &SessionId,
+        chunks: Vec<Vec<u8>>,
+        delay: Duration,
+    ) -> Result<(), ApiError> {
+        self.write_to_session(session_id, &chunks, delay).await
     }
 
-    fn get_terminal_size<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<TermSize, ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::get_terminal_size(self, session_id).await })
+    async fn get_terminal_size(&self, session_id: &SessionId) -> Result<TermSize, ApiError> {
+        SessionManager::get_terminal_size(self, session_id)
     }
 
-    fn get_application_cursor_mode<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::get_application_cursor_mode(self, session_id).await })
+    async fn get_application_cursor_mode(&self, session_id: &SessionId) -> Result<bool, ApiError> {
+        Ok(self.get_modes(session_id)?.application_cursor)
     }
 
-    fn resize_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
+    async fn resize_session(
+        &self,
+        session_id: &SessionId,
         cols: u16,
         rows: u16,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::resize_session(self, session_id, cols, rows).await })
-    }
-}
-
-impl<T> InputSessionStore for std::sync::Arc<T>
-where
-    T: InputSessionStore,
-{
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        (**self).resolve_session(requested)
-    }
-
-    fn write_to_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        data: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        (**self).write_to_session(session_id, data)
-    }
-
-    fn get_terminal_size<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<TermSize, ApiError>> + Send + 'a>> {
-        (**self).get_terminal_size(session_id)
-    }
-
-    fn get_application_cursor_mode<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + 'a>> {
-        (**self).get_application_cursor_mode(session_id)
-    }
-
-    fn resize_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        cols: u16,
-        rows: u16,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        (**self).resize_session(session_id, cols, rows)
-    }
-}
-
-impl<T> InputSessionStore for &T
-where
-    T: InputSessionStore + ?Sized,
-{
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        (**self).resolve_session(requested)
-    }
-
-    fn write_to_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        data: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        (**self).write_to_session(session_id, data)
-    }
-
-    fn get_terminal_size<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<TermSize, ApiError>> + Send + 'a>> {
-        (**self).get_terminal_size(session_id)
-    }
-
-    fn get_application_cursor_mode<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + 'a>> {
-        (**self).get_application_cursor_mode(session_id)
-    }
-
-    fn resize_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        cols: u16,
-        rows: u16,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        (**self).resize_session(session_id, cols, rows)
+    ) -> Result<(), ApiError> {
+        SessionManager::resize_session(self, session_id, cols, rows)
     }
 }
 
@@ -220,15 +128,15 @@ pub struct ScrollSent {
 }
 
 /// Drives input intents against a session store.
-pub struct InputService<S> {
-    sessions: S,
+pub struct InputService<'a, S> {
+    sessions: &'a S,
 }
 
-impl<S> InputService<S>
+impl<'a, S> InputService<'a, S>
 where
     S: InputSessionStore,
 {
-    pub fn new(sessions: S) -> Self {
+    pub fn new(sessions: &'a S) -> Self {
         Self { sessions }
     }
 
@@ -236,7 +144,9 @@ where
     pub async fn send_text(&self, session: Option<&str>, text: &str) -> Result<TextSent, ApiError> {
         let session_id = self.sessions.resolve_session(session).await?;
         let bytes = encode_text(text);
-        self.sessions.write_to_session(&session_id, &bytes).await?;
+        self.sessions
+            .write_input(&session_id, vec![bytes], Duration::ZERO)
+            .await?;
         Ok(TextSent {
             char_count: text.chars().count(),
         })
@@ -293,12 +203,13 @@ where
         }
 
         let key_count = sequence.len();
-        for (i, bytes) in sequence.into_iter().enumerate() {
-            if i > 0 && delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(u64::from(delay_ms))).await;
-            }
-            self.sessions.write_to_session(&session_id, &bytes).await?;
-        }
+        self.sessions
+            .write_input(
+                &session_id,
+                sequence,
+                Duration::from_millis(u64::from(delay_ms)),
+            )
+            .await?;
 
         Ok(KeysSent { key_count })
     }
@@ -313,7 +224,9 @@ where
         let session_id = self.sessions.resolve_session(session).await?;
         // encode_mouse_click_combined takes (col, row).
         let bytes = encode_mouse_click_combined(col, row);
-        self.sessions.write_to_session(&session_id, &bytes).await
+        self.sessions
+            .write_input(&session_id, vec![bytes], Duration::ZERO)
+            .await
     }
 
     /// Scroll a session up or down `amount` times, anchored at the screen centre.
@@ -341,10 +254,12 @@ where
             Err(_) => (SCROLL_FALLBACK_COL, SCROLL_FALLBACK_ROW),
         };
 
-        for _ in 0..amount {
-            let bytes = encode_scroll(direction, scroll_x, scroll_y);
-            self.sessions.write_to_session(&session_id, &bytes).await?;
-        }
+        let events = (0..amount)
+            .map(|_| encode_scroll(direction, scroll_x, scroll_y))
+            .collect();
+        self.sessions
+            .write_input(&session_id, events, Duration::ZERO)
+            .await?;
 
         Ok(ScrollSent { amount })
     }
@@ -418,51 +333,42 @@ mod tests {
     }
 
     impl InputSessionStore for FakeSessions {
-        fn resolve_session<'a>(
-            &'a self,
-            _requested: Option<&'a str>,
-        ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-            Box::pin(async move { Ok(self.id.clone()) })
+        async fn resolve_session(&self, _requested: Option<&str>) -> Result<SessionId, ApiError> {
+            Ok(self.id.clone())
         }
 
-        fn write_to_session<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
-            data: &'a [u8],
-        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-            Box::pin(async move {
-                self.writes.lock().expect("writes lock").push(data.to_vec());
-                Ok(())
-            })
+        async fn write_input(
+            &self,
+            _session_id: &SessionId,
+            chunks: Vec<Vec<u8>>,
+            _delay: Duration,
+        ) -> Result<(), ApiError> {
+            self.writes.lock().expect("writes lock").extend(chunks);
+            Ok(())
         }
 
-        fn get_terminal_size<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
-        ) -> Pin<Box<dyn Future<Output = Result<TermSize, ApiError>> + Send + 'a>> {
-            Box::pin(async move { Ok(self.size) })
+        async fn get_terminal_size(&self, _session_id: &SessionId) -> Result<TermSize, ApiError> {
+            Ok(self.size)
         }
 
-        fn get_application_cursor_mode<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
-        ) -> Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + 'a>> {
-            Box::pin(async move { Ok(self.app_cursor) })
+        async fn get_application_cursor_mode(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<bool, ApiError> {
+            Ok(self.app_cursor)
         }
 
-        fn resize_session<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
+        async fn resize_session(
+            &self,
+            _session_id: &SessionId,
             cols: u16,
             rows: u16,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-            Box::pin(async move {
-                self.resizes
-                    .lock()
-                    .expect("resizes lock")
-                    .push((cols, rows));
-                Ok(())
-            })
+        ) -> Result<(), ApiError> {
+            self.resizes
+                .lock()
+                .expect("resizes lock")
+                .push((cols, rows));
+            Ok(())
         }
     }
 

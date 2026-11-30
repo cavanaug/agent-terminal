@@ -30,6 +30,11 @@ impl TerminalEmulator {
         self.parser.process(bytes);
     }
 
+    /// The underlying vt100 screen (input modes, alternate screen, …).
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+
     /// Get the terminal size (cols, rows).
     ///
     /// Used in tests to verify resize operations.

@@ -1,89 +1,16 @@
-//! PTY session management using portable-pty.
+//! Low-level PTY process plumbing: spawning a child on a fresh PTY, reaping it
+//! and signalling its process group.
+//!
+//! The session actor that continuously reads the PTY lives in
+//! [`crate::daemon::session`]; this module has no async code.
 
-use std::io::{Read, Write};
-use std::sync::Arc;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use tokio::sync::mpsc;
-use tracing::{debug, error, warn};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DsrParseState {
-    Ground,
-    Esc,
-    Csi,
-    Csi6,
-}
-
-/// Tracks terminal cursor position and detects DSR cursor-position requests.
-struct CursorTracker {
-    parser: vt100::Parser,
-    dsr_state: DsrParseState,
-}
-
-impl CursorTracker {
-    fn new(size: TermSize) -> Self {
-        Self {
-            parser: vt100::Parser::new(size.rows, size.cols, 0),
-            dsr_state: DsrParseState::Ground,
-        }
-    }
-
-    fn resize(&mut self, size: TermSize) {
-        self.parser.screen_mut().set_size(size.rows, size.cols);
-    }
-
-    fn process_output(&mut self, bytes: &[u8]) -> Vec<(u16, u16)> {
-        let mut positions = Vec::new();
-        let mut segment_start = 0;
-
-        for (idx, &b) in bytes.iter().enumerate() {
-            if self.advance_dsr_state(b) {
-                self.parser.process(&bytes[segment_start..=idx]);
-                positions.push(self.cursor_position_one_indexed());
-                segment_start = idx + 1;
-            }
-        }
-
-        if segment_start < bytes.len() {
-            self.parser.process(&bytes[segment_start..]);
-        }
-
-        positions
-    }
-
-    fn cursor_position_one_indexed(&self) -> (u16, u16) {
-        let (row, col) = self.parser.screen().cursor_position();
-        (row.saturating_add(1), col.saturating_add(1))
-    }
-
-    fn advance_dsr_state(&mut self, b: u8) -> bool {
-        let mut detected = false;
-
-        self.dsr_state = match (self.dsr_state, b) {
-            (DsrParseState::Ground, 0x1b) => DsrParseState::Esc,
-            (DsrParseState::Ground, _) => DsrParseState::Ground,
-
-            (DsrParseState::Esc, b'[') => DsrParseState::Csi,
-            (DsrParseState::Esc, 0x1b) => DsrParseState::Esc,
-            (DsrParseState::Esc, _) => DsrParseState::Ground,
-
-            (DsrParseState::Csi, b'6') => DsrParseState::Csi6,
-            (DsrParseState::Csi, 0x1b) => DsrParseState::Esc,
-            (DsrParseState::Csi, _) => DsrParseState::Ground,
-
-            (DsrParseState::Csi6, b'n') => {
-                detected = true;
-                DsrParseState::Ground
-            }
-            (DsrParseState::Csi6, 0x1b) => DsrParseState::Esc,
-            (DsrParseState::Csi6, _) => DsrParseState::Ground,
-        };
-
-        detected
-    }
-}
 
 /// Terminal size in columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,673 +36,302 @@ impl From<TermSize> for PtySize {
     }
 }
 
-/// A PTY session wrapping a master PTY and child process.
-pub struct PtySession {
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
-    size: TermSize,
+/// A child process running on a freshly opened PTY.
+pub struct SpawnedPty {
+    pub master: Box<dyn MasterPty + Send>,
+    pub child: Box<dyn Child + Send + Sync>,
+    /// A private dup of the master fd, so the reader can `poll()` it and be
+    /// stopped independently of other handles.
+    pub reader: File,
+    pub writer: Box<dyn Write + Send>,
+    pub pid: Option<u32>,
 }
 
-impl PtySession {
-    /// Spawn a command in a new PTY session.
-    ///
-    /// If `cwd` is provided, the command will run in that directory.
-    /// Otherwise, it inherits the daemon's current directory.
-    ///
-    /// `env_overrides` sets environment variables in the child process,
-    /// overriding any inherited values (e.g. TERM, COLORTERM).
-    pub fn spawn(
-        command: &[String],
-        size: TermSize,
-        cwd: Option<&str>,
-        env_overrides: &[(String, String)],
-    ) -> Result<Self> {
-        if command.is_empty() {
-            anyhow::bail!("Command cannot be empty");
-        }
-
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(size.into())
-            .context("Failed to open PTY")?;
-
-        let mut cmd = CommandBuilder::new(&command[0]);
-        if command.len() > 1 {
-            cmd.args(&command[1..]);
-        }
-        if let Some(dir) = cwd {
-            cmd.cwd(dir);
-        }
-        for (key, value) in env_overrides {
-            cmd.env(key, value);
-        }
-
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .context("Failed to spawn command")?;
-
-        Ok(Self {
-            master: pair.master,
-            child,
-            size,
-        })
-    }
-
-    /// Get a reader for the PTY output.
-    pub fn reader(&self) -> Result<Box<dyn Read + Send>> {
-        self.master
-            .try_clone_reader()
-            .context("Failed to clone PTY reader")
-    }
-
-    /// Get a writer for the PTY input.
-    pub fn writer(&self) -> Result<Box<dyn Write + Send>> {
-        self.master
-            .take_writer()
-            .context("Failed to take PTY writer")
-    }
-    /// Get the current terminal size.
-    pub fn size(&self) -> TermSize {
-        self.size
-    }
-
-    /// Consume the session and return the master PTY and child process.
-    ///
-    /// Used by AsyncPtyHandle to keep the master for resize operations
-    /// and the child for proper process cleanup on shutdown.
-    pub fn into_parts(self) -> (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>) {
-        (self.master, self.child)
-    }
-}
-
-/// Buffer size for reading from PTY.
-const READ_BUFFER_SIZE: usize = 4096;
-
-/// Handle for async PTY I/O operations.
+/// Spawn `command` on a new PTY of `size`.
 ///
-/// Uses tokio channels for async I/O with background threads for the
-/// actual blocking PTY reads/writes.
-pub struct AsyncPtyHandle {
-    /// Sender for writing to PTY stdin.
-    write_tx: mpsc::Sender<Vec<u8>>,
-    /// Receiver for reading from PTY stdout.
-    /// Wrapped in Mutex for interior mutability so read() can take &self,
-    /// avoiding the need for &mut self which would require exclusive session access.
-    read_rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
-    /// Flag to signal shutdown.
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    /// Master PTY for resize operations (sends SIGWINCH).
-    /// Wrapped in Mutex to make AsyncPtyHandle Sync.
-    master: std::sync::Mutex<Box<dyn MasterPty + Send>>,
-    /// Child process handle for cleanup on shutdown.
-    /// Wrapped in Mutex to allow killing from shutdown().
-    child: std::sync::Mutex<Box<dyn Child + Send + Sync>>,
-    /// Current terminal size, updated on resize.
-    /// Wrapped in Mutex for interior mutability.
-    size: std::sync::Mutex<TermSize>,
-    /// Handle to the reader thread for cleanup.
-    reader_thread: Option<std::thread::JoinHandle<()>>,
-    /// Handle to the writer thread for cleanup.
-    writer_thread: Option<std::thread::JoinHandle<()>>,
-    /// Tracks cursor position from PTY output for DSR responses.
-    cursor_tracker: Arc<std::sync::Mutex<CursorTracker>>,
+/// The child gets exactly `env` (the daemon's own environment is not
+/// inherited) and runs in `cwd` when given. The slave side is closed in the
+/// daemon before returning so the reader sees EOF once the child (and any
+/// process sharing its terminal) has gone.
+pub fn spawn_pty(
+    command: &[String],
+    size: TermSize,
+    cwd: Option<&str>,
+    env: &[(String, String)],
+) -> Result<SpawnedPty> {
+    if command.is_empty() {
+        anyhow::bail!("Command cannot be empty");
+    }
+
+    let pair = native_pty_system()
+        .openpty(size.into())
+        .context("Failed to open PTY")?;
+
+    let mut cmd = CommandBuilder::new(&command[0]);
+    cmd.args(&command[1..]);
+    cmd.env_clear();
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    if let Some(dir) = cwd {
+        cmd.cwd(dir);
+    }
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .context("Failed to spawn command")?;
+    drop(pair.slave);
+
+    let master_fd = pair
+        .master
+        .as_raw_fd()
+        .context("PTY master has no file descriptor")?;
+    // SAFETY: duplicating a valid fd owned by `pair.master`; the new fd is
+    // owned exclusively by the returned File.
+    let dup = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error()).context("Failed to dup PTY master");
+    }
+    // SAFETY: `dup` is a fresh, valid fd we own.
+    let reader = File::from(unsafe { OwnedFd::from_raw_fd(dup) });
+    let writer = pair
+        .master
+        .take_writer()
+        .context("Failed to take PTY writer")?;
+    let pid = child.process_id();
+
+    Ok(SpawnedPty {
+        master: pair.master,
+        child,
+        reader,
+        writer,
+        pid,
+    })
 }
 
-impl AsyncPtyHandle {
-    /// Create async I/O channels for a PTY session.
-    ///
-    /// This spawns background threads for reading and writing to the PTY.
-    pub fn new(session: PtySession) -> Result<Self> {
-        let reader = session.reader()?;
-        let writer = session.writer()?;
-        let initial_size = session.size();
-        let (master, child) = session.into_parts();
+/// How a child process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitInfo {
+    /// Exit code when the process exited normally.
+    pub code: Option<i32>,
+    /// Signal name (e.g. `SIGTERM`) when the process was killed by a signal.
+    pub signal: Option<String>,
+}
 
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        // Create channels
-        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>(64);
-
-        let cursor_tracker = Arc::new(std::sync::Mutex::new(CursorTracker::new(initial_size)));
-
-        // Spawn reader thread
-        let reader_shutdown = shutdown.clone();
-        let reader_write_tx = write_tx.clone();
-        let reader_tracker = cursor_tracker.clone();
-        let reader_thread = std::thread::spawn(move || {
-            Self::reader_loop(
-                reader,
-                read_tx,
-                reader_write_tx,
-                reader_tracker,
-                reader_shutdown,
-            );
-        });
-
-        // Spawn writer thread
-        let writer_thread = std::thread::spawn(move || {
-            Self::writer_loop(writer, write_rx);
-        });
-
-        Ok(Self {
-            write_tx,
-            read_rx: tokio::sync::Mutex::new(read_rx),
-            shutdown,
-            master: std::sync::Mutex::new(master),
-            child: std::sync::Mutex::new(child),
-            size: std::sync::Mutex::new(initial_size),
-            reader_thread: Some(reader_thread),
-            writer_thread: Some(writer_thread),
-            cursor_tracker,
-        })
-    }
-
-    /// Resize the PTY and send SIGWINCH to the child process.
-    ///
-    /// Also updates the internal size tracking. Use `size()` to query.
-    pub fn resize(&self, size: TermSize) -> Result<()> {
-        self.master
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Master PTY mutex poisoned"))?
-            .resize(size.into())
-            .context("Failed to resize PTY")?;
-        // Update tracked size
-        *self
-            .size
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Size mutex poisoned"))? = size;
-
-        self.cursor_tracker
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Cursor tracker mutex poisoned"))?
-            .resize(size);
-        Ok(())
-    }
-    /// Send bytes to the PTY stdin.
-    pub async fn write(&self, data: &[u8]) -> Result<()> {
-        self.write_tx
-            .send(data.to_vec())
-            .await
-            .context("Failed to send to PTY input channel")
-    }
-
-    /// Receive bytes from the PTY stdout.
-    ///
-    /// Returns None if the PTY has closed.
-    pub async fn read(&self) -> Option<Vec<u8>> {
-        self.read_rx.lock().await.recv().await
-    }
-
-    /// Check if the child process has exited without blocking.
-    ///
-    /// Returns `Some(true)` if the process has exited, `Some(false)` if still running,
-    /// or `None` if the mutex is poisoned.
-    pub fn has_exited(&self) -> Option<bool> {
-        self.child
-            .lock()
-            .ok()
-            .and_then(|mut child| child.try_wait().ok())
-            .map(|status| status.is_some())
-    }
-
-    /// Shutdown the async PTY I/O and terminate the child process.
-    ///
-    /// This kills the child process to prevent orphaned processes,
-    /// then signals the I/O threads to stop.
-    pub async fn shutdown(&self) {
-        // Kill the child process first to prevent orphaned processes
-        if let Ok(mut child) = self.child.lock() {
-            if let Err(e) = child.kill() {
-                // Log but don't fail - process may have already exited
-                debug!(
-                    "Failed to kill child process (may have already exited): {}",
-                    e
-                );
+impl ExitInfo {
+    fn from_wait_status(status: libc::c_int) -> Self {
+        if libc::WIFSIGNALED(status) {
+            Self {
+                code: None,
+                signal: Some(signal_name(libc::WTERMSIG(status))),
             }
-            // Collect exit status to prevent zombie process accumulation.
-            // This is non-blocking since we just sent SIGKILL.
-            if let Err(e) = child.try_wait() {
-                debug!("Failed to collect child exit status: {}", e);
+        } else {
+            Self {
+                code: Some(libc::WEXITSTATUS(status)),
+                signal: None,
             }
         }
-
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        // Close the channels to unblock threads
-        self.read_rx.lock().await.close();
-    }
-
-    /// Reader loop running in a background thread.
-    fn reader_loop(
-        mut reader: Box<dyn Read + Send>,
-        read_tx: mpsc::Sender<Vec<u8>>,
-        write_tx: mpsc::Sender<Vec<u8>>,
-        cursor_tracker: Arc<std::sync::Mutex<CursorTracker>>,
-        shutdown: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let mut buf = vec![0u8; READ_BUFFER_SIZE];
-
-        loop {
-            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                debug!("PTY reader shutdown");
-                break;
-            }
-
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    debug!("PTY reader EOF");
-                    break;
-                }
-                Ok(n) => {
-                    let dsr_positions = match cursor_tracker.lock() {
-                        Ok(mut tracker) => tracker.process_output(&buf[..n]),
-                        Err(_) => {
-                            warn!("Cursor tracker mutex poisoned; skipping DSR detection");
-                            Vec::new()
-                        }
-                    };
-
-                    if !dsr_positions.is_empty() {
-                        for (row, col) in dsr_positions {
-                            let response = format!("\x1b[{};{}R", row, col).into_bytes();
-                            match write_tx.try_send(response) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    warn!(
-                                        "PTY write channel full; dropping synthetic DSR response"
-                                    );
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    debug!("PTY write channel closed while sending DSR response");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // Use blocking send since we're in a thread
-                    if read_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        debug!("PTY read channel closed");
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => {
-                    warn!("PTY read error: {}", e);
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Writer loop running in a background thread.
-    fn writer_loop(mut writer: Box<dyn Write + Send>, mut write_rx: mpsc::Receiver<Vec<u8>>) {
-        // Use blocking_recv since we're in a thread
-        while let Some(data) = write_rx.blocking_recv() {
-            if let Err(e) = writer.write_all(&data) {
-                error!("PTY write error: {}", e);
-                break;
-            }
-            if let Err(e) = writer.flush() {
-                error!("PTY flush error: {}", e);
-                break;
-            }
-        }
-        debug!("PTY writer exiting");
     }
 }
 
-impl Drop for AsyncPtyHandle {
-    fn drop(&mut self) {
-        // Kill the child process first to prevent orphaned processes.
-        // This mirrors the logic in shutdown() but is synchronous since Drop can't be async.
-        if let Ok(mut child) = self.child.lock() {
-            if let Err(e) = child.kill() {
-                // Process may have already exited, that's fine
-                debug!(
-                    "Failed to kill child on drop (may have already exited): {}",
-                    e
-                );
-            }
-            // Collect exit status to prevent zombie accumulation
-            if let Err(e) = child.try_wait() {
-                debug!("Failed to collect child exit status on drop: {}", e);
-            }
+/// Block until `pid` exits and reap it (no zombie is left behind).
+///
+/// Returns `None` if the process could not be waited on (e.g. it was already
+/// reaped elsewhere).
+pub fn wait_pid_blocking(pid: u32) -> Option<ExitInfo> {
+    let pid = pid as libc::pid_t;
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid with a valid out-pointer; blocking is intended and
+        // this is only ever called from a dedicated (non-tokio-worker) thread.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == pid {
+            return Some(ExitInfo::from_wait_status(status));
         }
-
-        // Signal threads to shutdown
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        // Note: We intentionally don't block on join() here because:
-        // 1. The reader thread may be blocked on a synchronous read() call
-        //    which cannot be interrupted without closing the PTY fd
-        // 2. The threads will terminate on their own when:
-        //    - Reader: PTY closes (EOF) or channel is dropped
-        //    - Writer: Channel closes when write_tx is dropped
-        //
-        // The thread handles are stored so they're not detached (which would
-        // cause issues with thread-local storage), but we don't wait for them.
-        // This is acceptable because the threads don't hold any resources that
-        // need explicit cleanup - the channels and PTY handles are cleaned up
-        // by their own Drop implementations.
-
-        // Log if threads are still running (helpful for debugging)
-        if let Some(ref handle) = self.reader_thread {
-            if !handle.is_finished() {
-                debug!("PTY reader thread still running on drop, will terminate on PTY close");
-            }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
         }
-        if let Some(ref handle) = self.writer_thread {
-            if !handle.is_finished() {
-                debug!("PTY writer thread still running on drop, will terminate on channel close");
-            }
+        return None;
+    }
+}
+
+/// Fallback reaper for children without a pid.
+pub fn wait_child_blocking(child: &mut (dyn Child + Send + Sync)) -> Option<ExitInfo> {
+    child.wait().ok().map(|status| ExitInfo {
+        code: if status.signal().is_some() {
+            None
+        } else {
+            Some(status.exit_code() as i32)
+        },
+        signal: status.signal().map(str::to_string),
+    })
+}
+
+/// Send `signal` to the process group led by `pid` (the PTY child is a session
+/// leader, so its pgid is its pid), falling back to the process itself.
+pub fn signal_group(pid: u32, signal: libc::c_int) {
+    let pid = pid as libc::pid_t;
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: plain signal delivery; pid is positive so this never targets
+    // "every process" (-1) or our own group (0).
+    unsafe {
+        if libc::killpg(pid, signal) != 0 {
+            libc::kill(pid, signal);
         }
     }
+}
+
+/// Send `signal` to the process group `pgid` only - never to a lone pid.
+/// Safe to use after the group leader has been reaped: a pgid cannot be
+/// reused while any member of the group is alive.
+pub fn signal_group_only(pgid: u32, signal: libc::c_int) {
+    let pgid = pgid as libc::pid_t;
+    if pgid > 0 {
+        // SAFETY: plain signal delivery to a positive process-group id.
+        unsafe {
+            libc::killpg(pgid, signal);
+        }
+    }
+}
+
+/// Escalation used to stop a session: SIGHUP, then SIGTERM after 100 ms, then
+/// SIGKILL after another 400 ms. The last entry's 2000 ms is not a delay
+/// before another signal but the grace period for the kernel to deliver
+/// SIGKILL and for the waiter thread to reap the child; if it is still not
+/// reaped after that (e.g. stuck in uninterruptible sleep) we log and give up.
+pub const KILL_ESCALATION: [(libc::c_int, Duration); 3] = [
+    (libc::SIGHUP, Duration::from_millis(100)),
+    (libc::SIGTERM, Duration::from_millis(400)),
+    (libc::SIGKILL, Duration::from_millis(2000)),
+];
+
+/// Conventional name for a signal number (`SIGTERM`), or `SIG{n}`.
+pub fn signal_name(signal: libc::c_int) -> String {
+    let name = match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGCHLD => "SIGCHLD",
+        libc::SIGCONT => "SIGCONT",
+        libc::SIGSTOP => "SIGSTOP",
+        libc::SIGTSTP => "SIGTSTP",
+        libc::SIGTTIN => "SIGTTIN",
+        libc::SIGTTOU => "SIGTTOU",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        libc::SIGWINCH => "SIGWINCH",
+        libc::SIGSYS => "SIGSYS",
+        _ => return format!("SIG{}", signal),
+    };
+    name.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regex::Regex;
     use std::io::Read;
-    use std::time::Duration;
 
-    #[test]
-    fn test_cursor_tracker_collects_cursor_positions_for_dsr_queries() {
-        let mut tracker = CursorTracker::new(TermSize { cols: 80, rows: 24 });
+    fn path_env() -> Vec<(String, String)> {
+        vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )]
+    }
 
-        assert_eq!(tracker.process_output(b"hello"), Vec::<(u16, u16)>::new());
-        assert_eq!(tracker.process_output(b"\x1b[6n"), vec![(1, 6)]);
-        assert_eq!(
-            tracker.process_output(b"x\x1b[6n\x1b[6n"),
-            vec![(1, 7), (1, 7)]
-        );
+    fn read_until(reader: &mut File, needle: &str) -> String {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&out).contains(needle) {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     #[test]
-    fn test_cursor_tracker_detects_dsr_across_chunk_boundary() {
-        let mut tracker = CursorTracker::new(TermSize { cols: 80, rows: 24 });
-
-        assert_eq!(tracker.process_output(b"\x1b["), Vec::<(u16, u16)>::new());
-        assert_eq!(tracker.process_output(b"6"), Vec::<(u16, u16)>::new());
-        assert_eq!(tracker.process_output(b"n"), vec![(1, 1)]);
-    }
-
-    #[test]
-    fn test_cursor_tracker_captures_position_at_dsr_boundary_with_trailing_output() {
-        let mut tracker = CursorTracker::new(TermSize { cols: 80, rows: 24 });
-
-        let positions = tracker.process_output(b"abc\x1b[6nxyz");
-
-        assert_eq!(positions, vec![(1, 4)]);
-        assert_eq!(tracker.cursor_position_one_indexed(), (1, 7));
-    }
-
-    #[test]
-    fn test_cursor_tracker_reports_one_indexed_position() {
-        let mut tracker = CursorTracker::new(TermSize { cols: 80, rows: 24 });
-        tracker.process_output(b"abc");
-
-        // Cursor is after 3 chars on first row => 1-indexed (1, 4)
-        assert_eq!(tracker.cursor_position_one_indexed(), (1, 4));
-    }
-
-    #[test]
-    fn test_spawn_echo_and_read_output() {
-        let session = PtySession::spawn(
-            &["echo".to_string(), "hello".to_string()],
+    fn spawn_echo_reads_output_and_reaps_exit_code() {
+        let mut pty = spawn_pty(
+            &["sh".into(), "-c".into(), "echo hello; exit 3".into()],
             TermSize::default(),
             None,
-            &[],
-        )
-        .expect("Failed to spawn echo");
-
-        let mut reader = session.reader().expect("Failed to get reader");
-
-        // Read output with timeout
-        let mut output = vec![0u8; 1024];
-        let mut total_read = 0;
-
-        // Give the process time to write output
-        std::thread::sleep(Duration::from_millis(100));
-
-        // Read available data
-        loop {
-            match reader.read(&mut output[total_read..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total_read += n;
-                    if total_read >= output.len() {
-                        break;
-                    }
-                    // Check if we got our expected output
-                    let s = String::from_utf8_lossy(&output[..total_read]);
-                    if s.contains("hello") {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-
-        let output_str = String::from_utf8_lossy(&output[..total_read]);
-        assert!(
-            output_str.contains("hello"),
-            "Expected 'hello' in output, got: {:?}",
-            output_str
-        );
-    }
-
-    #[test]
-    fn test_spawn_and_write_input() {
-        // Spawn cat which echoes input
-        let session = PtySession::spawn(&["cat".to_string()], TermSize::default(), None, &[])
-            .expect("Failed to spawn cat");
-
-        let mut writer = session.writer().expect("Failed to get writer");
-        let mut reader = session.reader().expect("Failed to get reader");
-
-        // Write some input
-        writer.write_all(b"test input\n").expect("Failed to write");
-        writer.flush().expect("Failed to flush");
-
-        // Give it time to echo back
-        std::thread::sleep(Duration::from_millis(100));
-
-        // Read the echoed output
-        let mut output = vec![0u8; 256];
-        let mut total_read = 0;
-
-        loop {
-            match reader.read(&mut output[total_read..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total_read += n;
-                    let s = String::from_utf8_lossy(&output[..total_read]);
-                    if s.contains("test input") {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-
-        let output_str = String::from_utf8_lossy(&output[..total_read]);
-        assert!(
-            output_str.contains("test input"),
-            "Expected 'test input' in output, got: {:?}",
-            output_str
-        );
-    }
-
-    #[tokio::test]
-    async fn test_async_pty_bash_exit() {
-        // Spawn bash
-        let session = PtySession::spawn(&["bash".to_string()], TermSize::default(), None, &[])
-            .expect("Failed to spawn bash");
-
-        let handle = AsyncPtyHandle::new(session).expect("Failed to create async handle");
-
-        // Give bash time to start and print prompt
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // Drain any initial output (prompt, etc.)
-        while let Ok(Some(_)) =
-            tokio::time::timeout(Duration::from_millis(100), handle.read()).await
-        {
-            // Keep reading until no more output
-        }
-
-        // Send exit command
-        handle.write(b"exit\n").await.expect("Failed to write exit");
-
-        // Wait a bit for bash to process
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // The channel should close when bash exits
-        // Try to read, should eventually return None or timeout
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            while handle.read().await.is_some() {
-                // Keep reading until EOF
-            }
-        })
-        .await;
-
-        // Either channel closed or we timed out - both are acceptable
-        // since we sent exit and bash should have terminated
-
-        // Shutdown should complete without hanging
-        let shutdown_result = tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await;
-        assert!(
-            shutdown_result.is_ok(),
-            "Shutdown timed out, tasks may be stuck"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_async_pty_handle_resize() {
-        // Spawn a shell
-        let session = PtySession::spawn(
-            &["sh".to_string()],
-            TermSize { cols: 80, rows: 24 },
-            None,
-            &[],
+            &path_env(),
         )
         .expect("spawn");
-
-        let handle = AsyncPtyHandle::new(session).expect("async handle");
-
-        // Resize via AsyncPtyHandle (sends SIGWINCH to child process)
-        handle
-            .resize(TermSize {
-                cols: 120,
-                rows: 40,
-            })
-            .expect("resize via async handle should succeed");
-
-        // Resize to smaller
-        handle
-            .resize(TermSize { cols: 40, rows: 10 })
-            .expect("resize to smaller should succeed");
-    }
-
-    #[tokio::test]
-    async fn test_async_pty_responds_to_dsr_cursor_query() {
-        let session = PtySession::spawn(
-            &[
-                "bash".to_string(),
-                "-lc".to_string(),
-                "printf 'abc\\033[6nxyz'; IFS=';' read -r -d R row col; printf 'ok:%s;%s\\n' \"$row\" \"$col\""
-                    .to_string(),
-            ],
-            TermSize::default(),
-            None,
-            &[],
-        )
-        .expect("Failed to spawn bash DSR test");
-
-        let handle = AsyncPtyHandle::new(session).expect("Failed to create async handle");
-
-        let result = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut collected = Vec::new();
-            while let Some(chunk) = handle.read().await {
-                collected.extend_from_slice(&chunk);
-                if String::from_utf8_lossy(&collected).contains("ok:") {
-                    break;
-                }
-            }
-            collected
-        })
-        .await;
-
-        let bytes = result.expect("Timed out waiting for DSR response");
-        let output = String::from_utf8_lossy(&bytes);
-        let captures = Regex::new(r"ok:\x1b\[(\d+);(\d+)")
-            .expect("valid regex")
-            .captures(&output)
-            .expect("Expected shell to receive DSR response with cursor coordinates");
-        let row: u16 = captures[1].parse().expect("row should parse");
-        let col: u16 = captures[2].parse().expect("col should parse");
-
+        let out = read_until(&mut pty.reader, "hello");
+        assert!(out.contains("hello"), "{out:?}");
+        let exit = wait_pid_blocking(pty.pid.expect("pid")).expect("reaped");
         assert_eq!(
-            (row, col),
-            (1, 4),
-            "Unexpected DSR response in output: {output:?}"
+            exit,
+            ExitInfo {
+                code: Some(3),
+                signal: None
+            }
         );
-
-        handle.shutdown().await;
     }
 
     #[test]
-    fn test_spawn_with_cwd() {
-        // Spawn pwd in /tmp and verify it outputs a path containing "tmp"
-        // Note: On macOS, /tmp is a symlink to /private/tmp
-        let session =
-            PtySession::spawn(&["pwd".to_string()], TermSize::default(), Some("/tmp"), &[])
-                .expect("Failed to spawn pwd with cwd");
+    fn spawn_uses_only_the_given_environment_and_cwd() {
+        let mut env = path_env();
+        env.push(("AT_PTY_TEST".into(), "given".into()));
+        let mut pty = spawn_pty(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "echo \"v=$AT_PTY_TEST h=${HOME:-unset}\"; pwd".into(),
+            ],
+            TermSize::default(),
+            Some("/tmp"),
+            &env,
+        )
+        .expect("spawn");
+        let out = read_until(&mut pty.reader, "tmp");
+        assert!(out.contains("v=given h=unset"), "{out:?}");
+        assert!(out.contains("tmp"), "{out:?}");
+        wait_pid_blocking(pty.pid.unwrap());
+    }
 
-        let mut reader = session.reader().expect("Failed to get reader");
+    #[test]
+    fn signal_group_kills_and_reports_signal_name() {
+        let pty = spawn_pty(
+            &["sleep".into(), "30".into()],
+            TermSize::default(),
+            None,
+            &path_env(),
+        )
+        .expect("spawn");
+        let pid = pty.pid.unwrap();
+        signal_group(pid, libc::SIGTERM);
+        let exit = wait_pid_blocking(pid).expect("reaped");
+        assert_eq!(exit.signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(exit.code, None);
+    }
 
-        // Give the process time to write output
-        std::thread::sleep(Duration::from_millis(100));
-
-        let mut output = vec![0u8; 256];
-        let mut total_read = 0;
-
-        loop {
-            match reader.read(&mut output[total_read..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total_read += n;
-                    let s = String::from_utf8_lossy(&output[..total_read]);
-                    // Check for tmp (handles both /tmp and /private/tmp on macOS)
-                    if s.contains("tmp") {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-
-        let output_str = String::from_utf8_lossy(&output[..total_read]);
-        assert!(
-            output_str.contains("tmp"),
-            "Expected pwd output to contain 'tmp', got: {:?}",
-            output_str
-        );
+    #[test]
+    fn signal_name_falls_back_to_number() {
+        assert_eq!(signal_name(libc::SIGKILL), "SIGKILL");
+        assert_eq!(signal_name(77), "SIG77");
     }
 }

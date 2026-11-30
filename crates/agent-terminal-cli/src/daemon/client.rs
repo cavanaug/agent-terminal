@@ -1,210 +1,537 @@
-//! Client for connecting to the daemon process.
+//! Client for connecting to the daemon: auto-start, protocol handshake and
+//! request timeouts.
 
-use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use agent_terminal_core::protocol::{Request, Response};
-use anyhow::{bail, Context, Result};
+use agent_terminal_core::error::{ApiError, ErrorCode};
+use agent_terminal_core::protocol::{
+    Command, Request, Response, ResponseData, SessionStatusKind, PROTOCOL_VERSION,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::time::timeout;
 use tracing::{debug, info};
 
-use crate::daemon::paths;
+use crate::daemon::paths::{RuntimePaths, INSTANCE_ENV_VAR, SOCKET_DIR_ENV_VAR};
+use crate::daemon::server::lock_is_free;
 
-/// Maximum time to wait for daemon to start up.
+/// Maximum time to wait for an auto-started daemon to accept connections.
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Interval between socket connection attempts.
-const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// After the daemon we spawned exits (e.g. it lost the lock race), keep trying
+/// to connect this long: the winner may still be binding.
+const LOST_RACE_GRACE: Duration = Duration::from_secs(1);
+
+/// Interval between connection attempts while a daemon starts.
+const RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Budget for requests without their own timeout.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Slack added to a command's own timeout for the round trip.
+const REQUEST_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
+
+/// Default `wait-for` timeout applied by the daemon when none is given.
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// How long to wait for an outdated daemon to go away after `Shutdown`.
+const OLD_DAEMON_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Starts a daemon process for the given paths.
+pub type DaemonStarter =
+    dyn Fn(&RuntimePaths) -> std::io::Result<std::process::Child> + Send + Sync;
+
+/// How long the client should wait for the daemon to answer `command`:
+/// the command's own timeout plus 5 s for blocking commands, 15 s otherwise.
+pub fn request_timeout(command: &Command) -> Duration {
+    let ms = Duration::from_millis;
+    match command {
+        Command::Snapshot {
+            await_change,
+            settle_ms,
+            timeout_ms,
+            ..
+        } if await_change.is_some() || *settle_ms > 0 => ms(*timeout_ms) + REQUEST_TIMEOUT_SLACK,
+        Command::WaitFor { timeout_ms, .. } => {
+            ms(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)) + REQUEST_TIMEOUT_SLACK
+        }
+        Command::Key { key, delay_ms, .. } if *delay_ms > 0 => {
+            let keys = key.split_whitespace().count().max(1) as u64;
+            DEFAULT_REQUEST_TIMEOUT + ms(u64::from(*delay_ms) * keys)
+        }
+        _ => DEFAULT_REQUEST_TIMEOUT,
+    }
+}
+
+/// Spawn `agent-terminal daemon --instance NAME`, detached.
+pub fn spawn_daemon_process(paths: &RuntimePaths) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe()?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("daemon")
+        .arg("--instance")
+        .arg(&paths.instance)
+        .env(SOCKET_DIR_ENV_VAR, &paths.dir)
+        .env(INSTANCE_ENV_VAR, &paths.instance)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid() is async-signal-safe; it detaches the daemon from the
+    // caller's session and controlling terminal (no SIGHUP/SIGINT from it).
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+/// What the daemon said to `Hello`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handshake {
+    Compatible,
+    Mismatch { protocol: u32, running: usize },
+}
 
 /// Client for communicating with the daemon.
 pub struct DaemonClient {
-    stream: UnixStream,
+    stream: BufReader<UnixStream>,
 }
 
 impl DaemonClient {
-    /// Connect to the daemon, starting it if necessary.
-    pub async fn connect() -> Result<Self> {
-        let socket_path = paths::get_socket_path(None);
-
-        // Try to connect directly first
-        if let Ok(stream) = UnixStream::connect(&socket_path).await {
-            debug!("Connected to existing daemon");
-            return Ok(Self { stream });
-        }
-
-        // Daemon not running, start it
-        info!("Daemon not running, starting...");
-        let child = Self::start_daemon()?;
-
-        // Wait for daemon to become available, checking if it crashes
-        let stream = Self::wait_for_daemon(&socket_path, child).await?;
-        Ok(Self { stream })
+    /// Connect to the daemon for `paths`, starting it if necessary, and check
+    /// that it speaks our protocol version.
+    pub async fn connect(paths: &RuntimePaths) -> Result<Self, ApiError> {
+        Self::connect_with(paths, &spawn_daemon_process).await
     }
 
-    /// Start the daemon as a background process.
-    ///
-    /// Returns the child process handle so we can detect early crashes.
-    fn start_daemon() -> Result<std::process::Child> {
-        use std::os::unix::process::CommandExt;
-
-        let exe = std::env::current_exe().context("Failed to get current executable path")?;
-
-        // Spawn daemon as detached background process.
-        // process_group(0) creates a new process group with the child as leader,
-        // preventing the daemon from receiving SIGHUP when the CLI's terminal closes.
-        let child = std::process::Command::new(exe)
-            .arg("daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .context("Failed to spawn daemon process")?;
-
-        Ok(child)
-    }
-
-    /// Wait for the daemon socket to become available.
-    ///
-    /// Checks if the daemon process crashes early to provide a faster error
-    /// instead of waiting for the full timeout.
-    async fn wait_for_daemon(
-        socket_path: &PathBuf,
-        mut child: std::process::Child,
-    ) -> Result<UnixStream> {
-        let start = std::time::Instant::now();
-
-        loop {
-            // Check if daemon crashed before we could connect
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    bail!(
-                        "Daemon exited immediately with status: {} (check logs or run 'agent-terminal daemon' directly to diagnose)",
-                        status
-                    );
-                }
-                Ok(None) => {
-                    // Still running, continue trying to connect
-                }
-                Err(e) => {
-                    // Error checking status, log but continue
-                    debug!("Error checking daemon status: {}", e);
-                }
-            }
-
-            match UnixStream::connect(socket_path).await {
-                Ok(stream) => {
-                    info!("Connected to daemon after {:?}", start.elapsed());
-                    return Ok(stream);
-                }
-                Err(_) => {
-                    if start.elapsed() > DAEMON_STARTUP_TIMEOUT {
-                        bail!("Daemon failed to start within {:?}", DAEMON_STARTUP_TIMEOUT);
-                    }
-                    tokio::time::sleep(RETRY_INTERVAL).await;
-                }
-            }
-        }
-    }
-
-    /// Send a request and wait for a response.
-    pub async fn request(&mut self, request: Request) -> Result<Response> {
-        self.request_with_timeout(request, Duration::from_secs(30))
+    /// Connect to an already-running daemon without starting one or checking
+    /// its protocol (used by `stop`). Returns `None` if no daemon is listening.
+    pub async fn connect_existing(paths: &RuntimePaths) -> Option<Self> {
+        UnixStream::connect(&paths.socket)
             .await
+            .ok()
+            .map(Self::from_stream)
+    }
+
+    /// [`DaemonClient::connect`] with an injectable daemon starter.
+    pub async fn connect_with(
+        paths: &RuntimePaths,
+        starter: &DaemonStarter,
+    ) -> Result<Self, ApiError> {
+        paths.ensure_dir()?;
+
+        let mut client = Self::connect_or_start(paths, starter).await?;
+        match client.handshake().await? {
+            Handshake::Compatible => return Ok(client),
+            Handshake::Mismatch { protocol, running } if running > 0 => {
+                return Err(ApiError::protocol_mismatch(
+                    PROTOCOL_VERSION,
+                    protocol,
+                    running,
+                ));
+            }
+            Handshake::Mismatch { protocol, .. } => {
+                info!(
+                    "Replacing idle daemon speaking protocol {} with protocol {}",
+                    protocol, PROTOCOL_VERSION
+                );
+                client.replace_idle_daemon(paths).await?;
+            }
+        }
+
+        let mut client = Self::connect_or_start(paths, starter).await?;
+        match client.handshake().await? {
+            Handshake::Compatible => Ok(client),
+            Handshake::Mismatch { protocol, running } => Err(ApiError::protocol_mismatch(
+                PROTOCOL_VERSION,
+                protocol,
+                running,
+            )),
+        }
+    }
+
+    fn from_stream(stream: UnixStream) -> Self {
+        Self {
+            stream: BufReader::new(stream),
+        }
+    }
+
+    async fn connect_or_start(
+        paths: &RuntimePaths,
+        starter: &DaemonStarter,
+    ) -> Result<Self, ApiError> {
+        if let Ok(stream) = UnixStream::connect(&paths.socket).await {
+            debug!("Connected to existing daemon");
+            return Ok(Self::from_stream(stream));
+        }
+        info!("Daemon not running, starting it");
+        let child = starter(paths).map_err(|e| {
+            ApiError::daemon_unavailable(format!("Failed to start daemon process: {e}"))
+        })?;
+        let stream = wait_for_daemon(paths, child).await?;
+        Ok(Self::from_stream(stream))
+    }
+
+    /// Send `Hello` and classify the reply.
+    async fn handshake(&mut self) -> Result<Handshake, ApiError> {
+        let hello = self
+            .request_with_timeout(
+                Request::new(uuid::Uuid::new_v4().to_string(), Command::Hello),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await;
+        match hello {
+            Ok(Response {
+                data:
+                    Some(ResponseData::Hello {
+                        protocol, running, ..
+                    }),
+                ..
+            }) => Ok(if protocol == PROTOCOL_VERSION {
+                Handshake::Compatible
+            } else {
+                Handshake::Mismatch { protocol, running }
+            }),
+            Ok(Response {
+                error: Some(err), ..
+            }) if err.code == ErrorCode::DaemonUnavailable => Err(err),
+            // A pre-versioning daemon rejects or mis-parses `Hello`; ask it
+            // how many sessions it has with a command every version knows.
+            _ => {
+                let running = self.legacy_running_sessions().await?;
+                Ok(Handshake::Mismatch {
+                    protocol: 0,
+                    running,
+                })
+            }
+        }
+    }
+
+    async fn legacy_running_sessions(&mut self) -> Result<usize, ApiError> {
+        let response = self
+            .request_with_timeout(
+                Request::new(uuid::Uuid::new_v4().to_string(), Command::ListSessions),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await?;
+        match response.data {
+            Some(ResponseData::Sessions { sessions }) => Ok(sessions
+                .iter()
+                .filter(|s| s.status == SessionStatusKind::Running)
+                .count()),
+            _ => Err(ApiError::daemon_unavailable(
+                "The running daemon speaks an unknown protocol and could not list its sessions",
+            )),
+        }
+    }
+
+    /// Ask an idle, outdated daemon to shut down, then wait until its socket
+    /// is gone and the instance lock is free before a new daemon is started.
+    ///
+    /// Remaining window: between our probe releasing the lock and the new
+    /// daemon taking it, another client may start a daemon too; the flock
+    /// makes exactly one of them win, so this is benign. Pre-versioning
+    /// daemons never take the lock; for them only the socket check applies.
+    async fn replace_idle_daemon(mut self, paths: &RuntimePaths) -> Result<(), ApiError> {
+        let _ = self
+            .request_with_timeout(
+                Request::new(uuid::Uuid::new_v4().to_string(), Command::Shutdown),
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await;
+        drop(self);
+        let start = Instant::now();
+        while paths.socket.exists() || !lock_is_free(&paths.lock) {
+            if start.elapsed() > OLD_DAEMON_EXIT_TIMEOUT {
+                return Err(ApiError::daemon_unavailable(format!(
+                    "Outdated daemon did not shut down within {}s",
+                    OLD_DAEMON_EXIT_TIMEOUT.as_secs()
+                )));
+            }
+            tokio::time::sleep(RETRY_INTERVAL).await;
+        }
+        Ok(())
+    }
+
+    /// Send a request and wait for the response, with a timeout derived from
+    /// the command (see [`request_timeout`]).
+    pub async fn request(&mut self, request: Request) -> Result<Response, ApiError> {
+        let budget = request_timeout(&request.command);
+        self.request_with_timeout(request, budget).await
     }
 
     /// Send a request and wait for a response with a custom timeout.
     pub async fn request_with_timeout(
         &mut self,
         request: Request,
-        timeout_duration: Duration,
-    ) -> Result<Response> {
-        let request_json =
-            serde_json::to_string(&request).context("Failed to serialize request")?;
-        debug!("Sending: {}", request_json);
+        timeout: Duration,
+    ) -> Result<Response, ApiError> {
+        let mut line = serde_json::to_string(&request)
+            .map_err(|e| ApiError::internal(format!("Failed to serialize request: {e}")))?;
+        line.push('\n');
+        debug!("Sending: {}", line.trim_end());
 
-        // Send request
+        let lost = |e: std::io::Error| {
+            ApiError::daemon_unavailable(format!("Lost connection to daemon: {e}"))
+        };
         self.stream
-            .write_all(request_json.as_bytes())
+            .get_mut()
+            .write_all(line.as_bytes())
             .await
-            .context("Failed to write request")?;
-        self.stream
-            .write_all(b"\n")
-            .await
-            .context("Failed to write newline")?;
-        self.stream.flush().await.context("Failed to flush")?;
+            .map_err(lost)?;
 
-        // Read response with timeout
-        let (reader, _writer) = self.stream.split();
-        let mut reader = BufReader::new(reader);
         let mut response_line = String::new();
-
-        let bytes_read = timeout(timeout_duration, reader.read_line(&mut response_line))
+        let read = tokio::time::timeout(timeout, self.stream.read_line(&mut response_line))
             .await
-            .context("Request timed out")?
-            .context("Failed to read response")?;
-
-        if bytes_read == 0 {
-            bail!("Daemon closed connection unexpectedly");
+            .map_err(|_| {
+                ApiError::timeout(
+                    format!(
+                        "No response from daemon within {}ms",
+                        timeout.as_millis()
+                    ),
+                    "The daemon may be overloaded or stuck; check its log or run 'agent-terminal stop'",
+                )
+            })?
+            .map_err(lost)?;
+        if read == 0 {
+            return Err(ApiError::daemon_unavailable(
+                "Daemon closed the connection unexpectedly",
+            ));
         }
-
         debug!("Received: {}", response_line.trim());
 
-        let response: Response =
-            serde_json::from_str(&response_line).context("Failed to parse response")?;
-        Ok(response)
+        serde_json::from_str(&response_line).map_err(|e| {
+            ApiError::daemon_unavailable(format!("Unreadable response from daemon: {e}"))
+        })
+    }
+}
+
+/// Poll `connect()` every 25 ms for up to 5 s. If the spawned daemon exits
+/// (e.g. another one won the lock), keep trying for up to 1 s more.
+async fn wait_for_daemon(
+    paths: &RuntimePaths,
+    mut child: std::process::Child,
+) -> Result<UnixStream, ApiError> {
+    let start = Instant::now();
+    let mut exited: Option<(Instant, std::process::ExitStatus)> = None;
+
+    loop {
+        if let Ok(stream) = UnixStream::connect(&paths.socket).await {
+            debug!("Connected to daemon after {:?}", start.elapsed());
+            return Ok(stream);
+        }
+        if exited.is_none() {
+            if let Ok(Some(status)) = child.try_wait() {
+                exited = Some((Instant::now(), status));
+            }
+        }
+        if let Some((at, status)) = exited {
+            if at.elapsed() >= LOST_RACE_GRACE {
+                return Err(ApiError::daemon_unavailable(format!(
+                    "Daemon exited ({}) without accepting connections; see {}",
+                    status,
+                    paths.log.display()
+                )));
+            }
+        }
+        if start.elapsed() >= DAEMON_STARTUP_TIMEOUT {
+            return Err(ApiError::daemon_unavailable(format!(
+                "Daemon did not accept connections within {}s; see {}",
+                DAEMON_STARTUP_TIMEOUT.as_secs(),
+                paths.log.display()
+            )));
+        }
+        tokio::time::sleep(RETRY_INTERVAL).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::paths::DirOrigin;
     use crate::daemon::server::DaemonServer;
-    use agent_terminal_core::protocol::Command;
+    use agent_terminal_core::format::RenderFeatures;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::UnixListener;
+
+    fn temp_paths(dir: &std::path::Path) -> RuntimePaths {
+        RuntimePaths::in_dir("test", dir.to_path_buf(), DirOrigin::UserSupplied)
+    }
+
+    fn no_start(_: &RuntimePaths) -> std::io::Result<std::process::Child> {
+        Err(std::io::Error::other("auto-start disabled in test"))
+    }
+
+    fn snapshot(await_change: Option<u64>, settle_ms: u64, timeout_ms: u64) -> Command {
+        Command::Snapshot {
+            session: None,
+            workspace: None,
+            format: None,
+            await_change,
+            settle_ms,
+            timeout_ms,
+            render_features: RenderFeatures::full(),
+        }
+    }
+
+    #[test]
+    fn request_timeout_derivation() {
+        let s = Duration::from_secs;
+        assert_eq!(request_timeout(&Command::ListSessions), s(15));
+        assert_eq!(request_timeout(&snapshot(None, 0, 60_000)), s(15));
+        assert_eq!(request_timeout(&snapshot(Some(1), 0, 60_000)), s(65));
+        assert_eq!(request_timeout(&snapshot(None, 100, 2_000)), s(7));
+        let wait = |t| Command::WaitFor {
+            pattern: "x".into(),
+            timeout_ms: t,
+            regex: None,
+            session: None,
+        };
+        assert_eq!(request_timeout(&wait(Some(120_000))), s(125));
+        assert_eq!(request_timeout(&wait(None)), s(35));
+        let key = Command::Key {
+            key: "a b c".into(),
+            delay_ms: 2000,
+            session: None,
+        };
+        assert_eq!(request_timeout(&key), s(21));
+    }
 
     #[tokio::test]
-    async fn test_client_connects_to_running_daemon() {
-        // Use a temp socket path
-        let temp_dir = std::env::temp_dir();
-        let socket_path = temp_dir.join(format!(
-            "agent-terminal-client-test-{}.sock",
-            std::process::id()
-        ));
-        let pid_path = socket_path.with_extension("pid");
-
-        // Start server
-        let server = DaemonServer::bind_to(socket_path.clone(), pid_path.clone())
+    async fn connects_to_running_daemon_with_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let server = DaemonServer::bind_to(paths.socket.clone(), paths.pid.clone())
             .await
-            .expect("Failed to bind server");
+            .expect("bind");
+        let stop = server.shutdown_signal();
+        let handle = tokio::spawn(async move { server.run().await });
 
-        let server_handle = tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(2), server.run()).await;
-        });
-
-        // Give server time to start
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Connect client directly (bypassing auto-start since we're using temp socket)
-        let stream = UnixStream::connect(&socket_path)
+        let mut client = DaemonClient::connect_with(&paths, &no_start)
             .await
-            .expect("Failed to connect");
-        let mut client = DaemonClient { stream };
-
-        // Send request
-        let request = Request {
-            id: "client-test-1".to_string(),
-            command: Command::ListSessions,
-        };
-
-        let response = client.request(request).await.expect("Request failed");
+            .expect("connect");
+        let response = client
+            .request(Request::new("client-test-1", Command::ListSessions))
+            .await
+            .expect("request");
         assert!(response.success);
         assert_eq!(response.id, "client-test-1");
 
-        // Clean up
-        server_handle.abort();
-        let _ = std::fs::remove_file(&socket_path);
+        stop.trigger();
+        handle.await.unwrap().unwrap();
+        assert!(!paths.socket.exists(), "socket removed on shutdown");
+    }
+
+    #[tokio::test]
+    async fn missing_daemon_and_failed_start_is_daemon_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = DaemonClient::connect_with(&temp_paths(dir.path()), &no_start)
+            .await
+            .err()
+            .expect("must fail");
+        assert_eq!(err.code, ErrorCode::DaemonUnavailable);
+    }
+
+    /// A fake daemon that answers `Hello` with a given protocol/running count
+    /// and records every command it receives. Removes its socket on Shutdown.
+    async fn fake_daemon(
+        paths: &RuntimePaths,
+        protocol: u32,
+        running: usize,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let socket = paths.socket.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: Request = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    let action = serde_json::to_value(&req.command).unwrap()["action"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    seen2.lock().unwrap().push(action.clone());
+                    let response = match req.command {
+                        Command::Hello => Response::success(
+                            req.id,
+                            ResponseData::Hello {
+                                protocol,
+                                version: "0.0.0".into(),
+                                pid: 1,
+                                sessions: running,
+                                running,
+                            },
+                        ),
+                        _ => Response::success(
+                            req.id,
+                            ResponseData::Ok {
+                                message: "ok".into(),
+                            },
+                        ),
+                    };
+                    let mut out = serde_json::to_string(&response).unwrap();
+                    out.push('\n');
+                    stream.get_mut().write_all(out.as_bytes()).await.unwrap();
+                    if action == "shutdown" {
+                        let _ = std::fs::remove_file(&socket);
+                        return;
+                    }
+                }
+            }
+        });
+        seen
+    }
+
+    #[tokio::test]
+    async fn protocol_mismatch_with_running_sessions_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let seen = fake_daemon(&paths, PROTOCOL_VERSION + 1, 2).await;
+
+        let err = DaemonClient::connect_with(&paths, &no_start)
+            .await
+            .err()
+            .expect("mismatch must fail");
+        assert_eq!(err.code, ErrorCode::ProtocolMismatch);
+        assert_eq!(
+            err.suggestion.as_deref(),
+            Some("run 'agent-terminal stop' (kills 2 sessions)")
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["hello"]);
+    }
+
+    #[tokio::test]
+    async fn protocol_mismatch_without_running_sessions_replaces_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let seen = fake_daemon(&paths, PROTOCOL_VERSION + 1, 0).await;
+
+        let started = Arc::new(Mutex::new(0));
+        let started2 = started.clone();
+        let starter = move |_: &RuntimePaths| {
+            *started2.lock().unwrap() += 1;
+            Err(std::io::Error::other("no real daemon in tests"))
+        };
+        let err = DaemonClient::connect_with(&paths, &starter)
+            .await
+            .err()
+            .expect("replacement start fails in test");
+        assert_eq!(err.code, ErrorCode::DaemonUnavailable);
+        assert_eq!(*seen.lock().unwrap(), vec!["hello", "shutdown"]);
+        assert_eq!(*started.lock().unwrap(), 1, "a new daemon was started");
     }
 }

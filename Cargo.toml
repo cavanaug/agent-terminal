@@ -35,4 +35,3 @@ unicode-width = "0.2"
 
 # System
 libc = "0.2"
-dirs = "5"

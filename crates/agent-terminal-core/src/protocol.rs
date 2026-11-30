@@ -22,23 +22,51 @@ fn default_term() -> String {
     "xterm-256color".to_string()
 }
 
+/// Version of the CLI <-> daemon wire protocol. Bump on any incompatible
+/// change to [`Request`], [`Command`] or [`Response`].
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// A request from CLI to daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
+    /// Protocol version the client speaks. Missing (pre-versioning clients) = 0.
+    #[serde(default)]
+    pub v: u32,
     pub id: String,
     pub command: Command,
+}
+
+impl Request {
+    /// Build a request for the current [`PROTOCOL_VERSION`].
+    pub fn new(id: impl Into<String>, command: Command) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            command,
+        }
+    }
 }
 
 /// Commands the daemon can execute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Command {
+    /// Handshake: ask the daemon for its protocol version and load.
+    /// Always answered, whatever the request's `v`.
+    Hello,
     /// Spawn a new PTY session.
     Spawn {
         command: Vec<String>,
         session_name: Option<String>,
-        /// Working directory for the spawned process.
+        /// Absolute working directory for the spawned process.
         cwd: Option<String>,
+        /// Complete environment for the child, resolved by the client
+        /// (caller's env, or the `--clean-env` subset, plus `--env` overrides).
+        /// `TERM`/`COLORTERM` come from `term`/`colorterm`; `AGENT_TERMINAL_*`
+        /// variables are always removed. When `PATH` is absent the daemon's
+        /// `PATH` is used so the command can still be resolved.
+        #[serde(default)]
+        env: Vec<(String, String)>,
         /// Optional explicit workspace root for the session.
         #[serde(default)]
         workspace: Option<String>,
@@ -201,6 +229,18 @@ impl Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseData {
+    /// Handshake reply.
+    Hello {
+        /// Daemon's [`PROTOCOL_VERSION`].
+        protocol: u32,
+        /// Daemon's crate version.
+        version: String,
+        pid: u32,
+        /// All sessions, including exited ones not yet removed.
+        sessions: usize,
+        /// Sessions whose process is still running.
+        running: usize,
+    },
     /// JSON screen state snapshot (`--format json`).
     ScreenState(ScreenState),
     /// ANSI text snapshot (`--format ansi`).
@@ -226,13 +266,39 @@ pub enum ResponseData {
     Ok { message: String },
 }
 
-/// Information about an active session.
+/// Whether a session's process is still running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatusKind {
+    #[default]
+    Running,
+    Exited,
+}
+
+/// Information about a session (running, or exited and not yet removed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
     pub name: Option<String>,
     pub command: Vec<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub status: SessionStatusKind,
+    /// Exit code when the process exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Signal name (e.g. `SIGTERM`) when the process was killed by a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// RFC 3339 time the process exit was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 #[cfg(test)]
@@ -259,6 +325,7 @@ mod tests {
             command: vec!["bash".to_string(), "-lc".to_string(), "pwd".to_string()],
             session_name: Some("editor".to_string()),
             cwd: Some("/tmp/project".to_string()),
+            env: vec![("FOO".to_string(), "bar".to_string())],
             workspace: Some("/tmp/workspace".to_string()),
             term: "xterm-256color".to_string(),
             colorterm: Some("truecolor".to_string()),
@@ -380,6 +447,63 @@ mod tests {
             }
             other => panic!("expected snapshot command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_new_stamps_protocol_version() {
+        let request = Request::new("1", Command::Hello);
+        assert_eq!(request.v, PROTOCOL_VERSION);
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"v":1,"id":"1","command":{"action":"hello"}}"#);
+    }
+
+    #[test]
+    fn request_without_version_deserializes_as_v0() {
+        let request: Request =
+            serde_json::from_str(r#"{"id":"1","command":{"action":"list_sessions"}}"#).unwrap();
+        assert_eq!(request.v, 0);
+    }
+
+    #[test]
+    fn hello_response_serde_roundtrip() {
+        let data = ResponseData::Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "1.2.3".to_string(),
+            pid: 42,
+            sessions: 3,
+            running: 2,
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(json.contains(r#""type":"hello""#));
+        let decoded: ResponseData = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn spawn_env_defaults_to_empty() {
+        let command: Command = serde_json::from_str(
+            r#"{"action":"spawn","command":["sh"],"session_name":null,"cwd":null}"#,
+        )
+        .unwrap();
+        match command {
+            Command::Spawn { env, .. } => assert!(env.is_empty()),
+            other => panic!("expected spawn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_info_reports_exit_status() {
+        let info: SessionInfo = serde_json::from_str(
+            r#"{"id":"a","name":"x","command":["sh"],"created_at":"t","status":"exited","exit_code":3}"#,
+        )
+        .unwrap();
+        assert_eq!(info.status, SessionStatusKind::Exited);
+        assert_eq!(info.exit_code, Some(3));
+
+        let legacy: SessionInfo =
+            serde_json::from_str(r#"{"id":"a","name":null,"command":[],"created_at":"t"}"#)
+                .unwrap();
+        assert_eq!(legacy.status, SessionStatusKind::Running);
     }
 
     #[test]

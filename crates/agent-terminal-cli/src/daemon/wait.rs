@@ -13,105 +13,65 @@
 //! until it matches or the timeout fires.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::RenderFeatures;
+use tokio::sync::watch;
 
-use crate::daemon::session::{SessionId, SessionManager, SnapshotData, SnapshotOptions};
+use crate::daemon::session::{
+    next_change, SessionId, SessionManager, SessionStatus, SnapshotData, SnapshotOptions,
+};
 
 /// Default wait timeout when the caller doesn't specify one.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-/// How often the frame stream is polled while waiting.
-const POLL_INTERVAL_MS: u64 = 100;
-
 /// Compiled-regex size limit, to bound compilation cost.
 const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 
-/// The session-layer capabilities wait-for needs: resolve a session and read
-/// the next screen frame. Reuses the same `SessionManager`/fake testing pattern
-/// as the snapshot frame seam, but stays narrow to exactly what wait-for uses.
+/// The session-layer capabilities wait-for needs: resolve a session, read
+/// the current screen, subscribe to change notifications, and check whether
+/// the process is still running.
 pub trait WaitFrameSource: Send + Sync {
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>>;
+    fn resolve_session(
+        &self,
+        requested: Option<&str>,
+    ) -> impl Future<Output = Result<SessionId, ApiError>> + Send;
 
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
+    fn get_snapshot_data_with_options(
+        &self,
+        session_id: &SessionId,
         options: SnapshotOptions,
         render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>>;
+    ) -> impl Future<Output = Result<SnapshotData, ApiError>> + Send;
+
+    /// Change-generation receiver for the session.
+    fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError>;
+
+    /// Current lifecycle status of the session.
+    fn status(&self, session_id: &SessionId) -> Result<SessionStatus, ApiError>;
 }
 
 impl WaitFrameSource for SessionManager {
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        Box::pin(async move { SessionManager::resolve_session(self, requested).await })
+    async fn resolve_session(&self, requested: Option<&str>) -> Result<SessionId, ApiError> {
+        self.resolve_id(requested)
     }
 
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
+    async fn get_snapshot_data_with_options(
+        &self,
+        session_id: &SessionId,
         options: SnapshotOptions,
         render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-        Box::pin(async move {
-            SessionManager::get_snapshot_data_with_options(
-                self,
-                session_id,
-                options,
-                render_features,
-            )
-            .await
-        })
-    }
-}
-
-impl<T> WaitFrameSource for std::sync::Arc<T>
-where
-    T: WaitFrameSource,
-{
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        (**self).resolve_session(requested)
+    ) -> Result<SnapshotData, ApiError> {
+        SessionManager::get_snapshot_data_with_options(self, session_id, options, render_features)
     }
 
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        options: SnapshotOptions,
-        render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-        (**self).get_snapshot_data_with_options(session_id, options, render_features)
-    }
-}
-
-impl<T> WaitFrameSource for &T
-where
-    T: WaitFrameSource + ?Sized,
-{
-    fn resolve_session<'a>(
-        &'a self,
-        requested: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-        (**self).resolve_session(requested)
+    fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
+        SessionManager::subscribe(self, session_id)
     }
 
-    fn get_snapshot_data_with_options<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        options: SnapshotOptions,
-        render_features: RenderFeatures,
-    ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-        (**self).get_snapshot_data_with_options(session_id, options, render_features)
+    fn status(&self, session_id: &SessionId) -> Result<SessionStatus, ApiError> {
+        SessionManager::status(self, session_id)
     }
 }
 
@@ -169,23 +129,25 @@ pub struct WaitOutcome {
 }
 
 /// Waits for screen text to match a pattern, polling a frame stream.
-pub struct WaitService<S> {
-    sessions: S,
+pub struct WaitService<'a, S> {
+    sessions: &'a S,
 }
 
-impl<S> WaitService<S>
+impl<'a, S> WaitService<'a, S>
 where
     S: WaitFrameSource,
 {
-    pub fn new(sessions: S) -> Self {
+    pub fn new(sessions: &'a S) -> Self {
         Self { sessions }
     }
 
-    /// Poll the session's screen until `pattern` appears, or time out.
+    /// Wait until `pattern` appears on the session's screen, or time out.
     ///
-    /// `pattern` is matched literally unless `regex` is `Some(true)`. On a
-    /// match, returns the matched text and elapsed time. A timeout (or an
-    /// invalid regex) is an `Err`, preserving the daemon's wait-for behaviour.
+    /// `pattern` is matched literally unless `regex` is `Some(true)`. The
+    /// screen is re-checked on every change notification (plus a safety
+    /// tick). If the process has exited (or exits while waiting) the final
+    /// screen is checked once and an unmet wait fails with `SESSION_EXITED`.
+    /// A timeout fails with `TIMEOUT`.
     pub async fn wait_for(
         &self,
         session: Option<&str>,
@@ -197,28 +159,18 @@ where
         let matcher = Matcher::build(pattern, regex.unwrap_or(false))?;
 
         let session_id = self.sessions.resolve_session(session).await?;
+        let mut changes = self.sessions.subscribe(&session_id)?;
 
-        // wait-for only needs screen text; ask for rows, skip elements/clusters/hash.
-        let options = SnapshotOptions {
-            with_rows: true,
-            ..SnapshotOptions::default()
-        };
-        let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
+        // wait-for only needs screen text; skip elements/clusters/hash.
+        let options = SnapshotOptions::default();
         let start = Instant::now();
+        let deadline = start + timeout;
 
         loop {
-            let elapsed = start.elapsed();
-            if elapsed >= timeout {
-                return Err(ApiError::command_failed_with_suggestion(
-                    format!(
-                        "Timeout waiting for '{}' after {}ms",
-                        pattern,
-                        elapsed.as_millis()
-                    ),
-                    "The pattern was not found within the timeout. Try increasing --timeout or check if the expected text actually appears.",
-                ));
-            }
-
+            changes.borrow_and_update();
+            // Read status before the frame so an exit is never missed: if the
+            // status says exited, the frame read after it is final.
+            let status = self.sessions.status(&session_id)?;
             let frame = self
                 .sessions
                 .get_snapshot_data_with_options(&session_id, options, RenderFeatures::text_only())
@@ -231,7 +183,23 @@ where
                 });
             }
 
-            tokio::time::sleep(poll_interval).await;
+            if !status.is_running() {
+                return Err(ApiError::session_exited(
+                    session.unwrap_or("default"),
+                    format!("{}; '{}' never appeared", status.describe(), pattern),
+                ));
+            }
+
+            if !next_change(&mut changes, deadline).await {
+                return Err(ApiError::timeout(
+                    format!(
+                        "Timeout waiting for '{}' after {}ms",
+                        pattern,
+                        start.elapsed().as_millis()
+                    ),
+                    "The pattern was not found within the timeout. Try increasing --timeout or check if the expected text actually appears.",
+                ));
+            }
         }
     }
 }
@@ -288,11 +256,14 @@ mod tests {
 
     // ---- WaitService: interface tests over a fake frame stream ----
 
-    /// Frame stream fake: yields scripted screen texts, then repeats the last.
+    /// Frame stream fake: yields scripted screen texts, then repeats the
+    /// last. Signals a change whenever more scripted frames remain.
     struct FakeFrames {
         id: SessionId,
         frames: Mutex<VecDeque<String>>,
         last: Mutex<String>,
+        changes: watch::Sender<u64>,
+        status: Mutex<SessionStatus>,
     }
 
     impl FakeFrames {
@@ -301,52 +272,70 @@ mod tests {
                 id: SessionId::from("session-1"),
                 frames: Mutex::new(frames.iter().map(|s| s.to_string()).collect()),
                 last: Mutex::new(String::new()),
+                changes: watch::channel(0).0,
+                status: Mutex::new(SessionStatus::Running),
             }
+        }
+
+        fn exited(self) -> Self {
+            *self.status.lock().unwrap() = SessionStatus::Exited {
+                code: Some(0),
+                signal: None,
+                at: chrono::Utc::now(),
+            };
+            self
         }
 
         fn next_text(&self) -> String {
             let mut q = self.frames.lock().expect("frames lock");
-            if let Some(text) = q.pop_front() {
+            let text = if let Some(text) = q.pop_front() {
                 *self.last.lock().expect("last lock") = text.clone();
                 text
             } else {
                 self.last.lock().expect("last lock").clone()
+            };
+            if !q.is_empty() {
+                self.changes.send_modify(|g| *g += 1);
             }
+            text
         }
     }
 
     impl WaitFrameSource for FakeFrames {
-        fn resolve_session<'a>(
-            &'a self,
-            _requested: Option<&'a str>,
-        ) -> Pin<Box<dyn Future<Output = Result<SessionId, ApiError>> + Send + 'a>> {
-            Box::pin(async move { Ok(self.id.clone()) })
+        async fn resolve_session(&self, _requested: Option<&str>) -> Result<SessionId, ApiError> {
+            Ok(self.id.clone())
         }
 
-        fn get_snapshot_data_with_options<'a>(
-            &'a self,
-            _session_id: &'a SessionId,
+        async fn get_snapshot_data_with_options(
+            &self,
+            _session_id: &SessionId,
             _options: SnapshotOptions,
             _render_features: RenderFeatures,
-        ) -> Pin<Box<dyn Future<Output = Result<SnapshotData, ApiError>> + Send + 'a>> {
-            Box::pin(async move {
-                let text = self.next_text();
-                Ok(SnapshotData {
-                    text,
-                    cursor_pos: (0, 0),
-                    cursor_visible: true,
-                    size: TermSize { cols: 80, rows: 24 },
-                    term: "xterm-256color".to_string(),
-                    elements: None,
-                    content_hash: None,
-                    rows: Some(vec![RowEntry {
-                        r: 0,
-                        t: String::new(),
-                        spans: vec![],
-                    }]),
-                    clusters: None,
-                })
+        ) -> Result<SnapshotData, ApiError> {
+            let text = self.next_text();
+            Ok(SnapshotData {
+                text,
+                cursor_pos: (0, 0),
+                cursor_visible: true,
+                size: TermSize { cols: 80, rows: 24 },
+                term: "xterm-256color".to_string(),
+                elements: None,
+                content_hash: None,
+                rows: Some(vec![RowEntry {
+                    r: 0,
+                    t: String::new(),
+                    spans: vec![],
+                }]),
+                clusters: None,
             })
+        }
+
+        fn subscribe(&self, _session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
+            Ok(self.changes.subscribe())
+        }
+
+        fn status(&self, _session_id: &SessionId) -> Result<SessionStatus, ApiError> {
+            Ok(self.status.lock().unwrap().clone())
         }
     }
 
@@ -389,6 +378,49 @@ mod tests {
             .expect_err("should time out");
 
         assert!(err.message.contains("Timeout waiting for"));
+        assert_eq!(err.code, agent_terminal_core::error::ErrorCode::Timeout);
+    }
+
+    #[tokio::test]
+    async fn wait_for_is_woken_by_changes_not_polling() {
+        // Five frames; each read signals the next. Event-driven waiting must
+        // reach the last frame long before five safety ticks (1.25 s).
+        let frames = FakeFrames::new(&["a", "b", "c", "d", "Ready"]);
+        let service = WaitService::new(&frames);
+        let start = Instant::now();
+        service
+            .wait_for(Some("shell"), "Ready", Some(5000), Some(false))
+            .await
+            .expect("match");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_on_exited_session_checks_final_screen_once() {
+        let frames = FakeFrames::new(&["bye"]).exited();
+        let service = WaitService::new(&frames);
+        let outcome = service
+            .wait_for(Some("shell"), "bye", Some(5000), Some(false))
+            .await
+            .expect("final screen matches");
+        assert_eq!(outcome.matched_text, "bye");
+
+        let frames = FakeFrames::new(&["bye"]).exited();
+        let service = WaitService::new(&frames);
+        let start = Instant::now();
+        let err = service
+            .wait_for(Some("shell"), "NEVER", Some(5000), Some(false))
+            .await
+            .expect_err("unmet wait on exited session");
+        assert_eq!(
+            err.code,
+            agent_terminal_core::error::ErrorCode::SessionExited
+        );
+        assert!(start.elapsed() < Duration::from_millis(200));
     }
 
     #[tokio::test]
