@@ -163,9 +163,112 @@ pub(crate) mod test_support {
 #[cfg(test)]
 pub(crate) use test_support::SimpleGrid;
 
+/// Where literal text was found on screen (0-based, display columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextMatch {
+    pub row: u16,
+    pub col: u16,
+    /// Width in display columns.
+    pub width: u16,
+}
+
+impl TextMatch {
+    /// The cell at the middle of the match (`col + width / 2`).
+    pub fn center(&self) -> (u16, u16) {
+        (self.row, self.col + self.width / 2)
+    }
+}
+
+/// Find the `nth` (1-based) occurrence of `needle` on the grid, in reading
+/// order. Occurrences do not overlap and never span rows; columns are display
+/// columns (wide characters count two).
+pub fn find_text<G: ScreenGrid + ?Sized>(grid: &G, needle: &str, nth: usize) -> Option<TextMatch> {
+    if needle.is_empty() || nth == 0 {
+        return None;
+    }
+    let mut seen = 0;
+    for row in 0..grid.rows() {
+        // Row text plus, per cell, (byte offset, column, width).
+        let mut text = String::new();
+        let mut cells: Vec<(usize, u16, u16)> = Vec::new();
+        for col in 0..grid.cols() {
+            let Some(cell) = grid.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                if let Some(last) = cells.last_mut() {
+                    last.2 += 1;
+                }
+                continue;
+            }
+            cells.push((text.len(), col, 1));
+            text.push_str(&cell.text);
+        }
+        let cell_at = |byte: usize| cells.iter().rposition(|c| c.0 <= byte);
+        for (start, matched) in text.match_indices(needle) {
+            seen += 1;
+            if seen < nth {
+                continue;
+            }
+            let first = cell_at(start)?;
+            let last = cell_at(start + matched.len() - 1)?;
+            let col = cells[first].1;
+            let end = cells[last].1 + cells[last].2;
+            return Some(TextMatch {
+                row,
+                col,
+                width: end - col,
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_text_counts_occurrences_in_reading_order() {
+        let grid = SimpleGrid::from_text(&["  [OK] [OK]", "[OK]"], 12);
+        let m = |n| find_text(&grid, "[OK]", n);
+        assert_eq!(
+            m(1),
+            Some(TextMatch {
+                row: 0,
+                col: 2,
+                width: 4
+            })
+        );
+        assert_eq!(m(2).unwrap().col, 7);
+        assert_eq!(m(3).unwrap().row, 1);
+        assert_eq!(m(4), None);
+        assert_eq!(m(0), None);
+        assert_eq!(m(1).unwrap().center(), (0, 4));
+        assert_eq!(find_text(&grid, "", 1), None);
+        assert_eq!(find_text(&grid, "missing", 1), None);
+    }
+
+    #[test]
+    fn find_text_uses_display_columns() {
+        let grid = SimpleGrid::from_text(&["日本 OK"], 10);
+        assert_eq!(
+            find_text(&grid, "OK", 1),
+            Some(TextMatch {
+                row: 0,
+                col: 5,
+                width: 2
+            })
+        );
+        assert_eq!(
+            find_text(&grid, "本", 1),
+            Some(TextMatch {
+                row: 0,
+                col: 2,
+                width: 2
+            })
+        );
+    }
 
     #[test]
     fn screen_cell_creation() {

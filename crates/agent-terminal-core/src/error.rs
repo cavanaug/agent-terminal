@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::keys::KeyError;
+use crate::mouse::MouseError;
+
 /// Error codes for protocol responses.
 ///
 /// Serialized in `SCREAMING_SNAKE_CASE`; each maps to a process exit code
@@ -340,6 +343,43 @@ impl ApiError {
             ),
         }
     }
+
+    /// The program cannot take this input (e.g. `scroll` with neither mouse
+    /// reporting nor the alternate screen).
+    pub fn not_supported(message: impl Into<String>, suggestion: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::NotSupported,
+            message: message.into(),
+            suggestion: Some(suggestion.into()),
+        }
+    }
+}
+
+impl From<KeyError> for ApiError {
+    fn from(error: KeyError) -> Self {
+        let code = match error {
+            KeyError::UnknownKey { .. } => ErrorCode::UnknownKey,
+            KeyError::UnsupportedCombination { .. } => ErrorCode::UnsupportedKey,
+            KeyError::InvalidToken { .. } | KeyError::Empty => ErrorCode::InvalidInput,
+        };
+        let message = error.to_string();
+        Self::new(code, message, error.hint())
+    }
+}
+
+impl From<MouseError> for ApiError {
+    fn from(error: MouseError) -> Self {
+        let code = match error {
+            MouseError::NotEnabled => ErrorCode::MouseNotEnabled,
+            MouseError::OutOfRange { .. } => ErrorCode::InvalidInput,
+            MouseError::UnsupportedModifier { .. } => ErrorCode::UnsupportedKey,
+        };
+        let message = match error {
+            MouseError::NotEnabled => "The program has not enabled mouse reporting".to_string(),
+            ref other => other.to_string(),
+        };
+        Self::new(code, message, error.hint())
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +482,35 @@ mod tests {
         assert!(display.contains("[SESSION_NOT_FOUND]"));
         assert!(display.contains("abc"));
         assert!(display.contains("(hint:"));
+    }
+
+    #[test]
+    fn key_and_mouse_errors_map_to_codes() {
+        let unknown: ApiError = KeyError::UnknownKey {
+            token: "<Foo>".into(),
+            suggestion: None,
+        }
+        .into();
+        assert_eq!(unknown.code, ErrorCode::UnknownKey);
+        assert!(unknown.suggestion.unwrap().contains("<lt>"));
+        let unsupported: ApiError = KeyError::UnsupportedCombination {
+            key: "<C-S-c>".into(),
+            reason: "r".into(),
+        }
+        .into();
+        assert_eq!(unsupported.code, ErrorCode::UnsupportedKey);
+        let invalid: ApiError = KeyError::InvalidToken {
+            token: "Hyper+x".into(),
+            reason: "r".into(),
+        }
+        .into();
+        assert_eq!(invalid.code, ErrorCode::InvalidInput);
+        let mouse: ApiError = MouseError::NotEnabled.into();
+        assert_eq!(mouse.code, ErrorCode::MouseNotEnabled);
+        assert_eq!(mouse.exit_code(), 7);
+        assert!(mouse.suggestion.is_some());
+        let none = ApiError::not_supported("m", "h");
+        assert_eq!(none.exit_code(), 7);
     }
 
     #[test]

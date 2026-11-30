@@ -3,7 +3,11 @@
 use super::{single_uppercase, Input, Key, KeyCode, KeyError, KeyboardModes};
 
 /// Bracketed-paste policy for [`encode_literal_text`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
 pub enum PasteMode {
     /// Wrap iff the program enabled bracketed paste and the text contains a
     /// newline or another control character.
