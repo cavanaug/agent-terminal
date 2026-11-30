@@ -13,8 +13,9 @@ the migration table below. The agent guide is now built into the binary:
   colours, kitty keyboard) are answered, and the final screen of an exited
   program stays readable for 10 minutes (`status=exited(0)`).
 - **`send` with vim key notation**: `send 'ihello<Esc>:wq<CR>'`. `type` is now
-  strictly literal (bracketed paste when enabled); `press` accepts vim, tmux,
-  Playwright and dash-word spellings and `--repeat N`.
+  strictly literal (bracketed paste when enabled); `press` takes one key per
+  argument in the same notation (brackets optional: `press Enter C-c S-Tab`)
+  and `--repeat N`.
 - **Honest key encoding** for the program's keyboard mode (legacy,
   modifyOtherKeys, kitty). Combinations that can't be expressed fail with
   `UNSUPPORTED_KEY` instead of silently losing a modifier.
@@ -71,7 +72,9 @@ the migration table below. The agent guide is now built into the binary:
 | `spawn -n x …` | `spawn --name x -- …` |
 | `spawn --geometry 120x40 …` | `spawn --size 120x40 -- …` |
 | `spawn --xterm direct …` | `spawn --term direct -- …` |
-| `press "Ctrl+C"` | unchanged, or `press C-c`, or `send '<C-c>'` |
+| `press "Ctrl+C"` | `press C-c` or `send '<C-c>'` |
+| `press ArrowUp` | `press Up` |
+| `press "Tab Tab Enter"` | `press Tab Tab Enter` |
 | `press "Escape : w q Enter"` | `send '<Esc>:wq<CR>'` |
 | `type ":wq"` + `press Enter` | `send ':wq<CR>'` |
 | `type "a\nb"` (escape processing) | `send 'a<CR>b'` or `type $'a\nb'` |

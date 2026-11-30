@@ -58,9 +58,9 @@ Single quotes also stop the shell from expanding `$`, `!`, and `*`.
   arguments are joined with one space. `--paste auto|always|never` controls
   bracketed paste (default `auto`: only when the program enabled it and the
   text has a newline or control character).
-- `press`: each argument (split on spaces) is one key; multi-character text
-  like `:wq` is an error. Accepts `<C-x>`, `C-x`, `Ctrl+x`, `Control+X`,
-  `Ctrl-x`, `ArrowUp`, `Up`, `PgDn`, `F5`, `Space`, `Plus`, `q`, `:`.
+- `press`: one key per argument, in the same notation as `send` with the
+  brackets optional: `press Enter C-c S-Tab Up F5 q`. Multi-character text
+  like `:wq` is an error.
 - `--delay MS` on `send`/`press` paces the input (slow TUIs).
 
 Common keys: `<CR>` `<Esc>` `<Tab>` `<S-Tab>` `<BS>` `<Del>` `<Space>`

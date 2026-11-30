@@ -41,7 +41,7 @@ const PASTE_END: &str = "\x1b[201~";
 ///
 /// Deviation from the spec's §2.4 table ("S-other printable → the char
 /// itself"): shift on a character with no uppercase form (`<S-1>`,
-/// `<S-Space>`, `Shift+1`, `<M-S-1>`) is rejected in legacy mode, because the
+/// `<S-Space>`, `<S-1>`, `<M-S-1>`) is rejected in legacy mode, because the
 /// result would be indistinguishable from the unshifted key. It is encoded as
 /// `\e[27;2;49~` with modifyOtherKeys (level ≥ 1) and `\e[49;2u` with kitty.
 pub fn encode_key(key: &Key, modes: &KeyboardModes) -> Result<Vec<u8>, KeyError> {

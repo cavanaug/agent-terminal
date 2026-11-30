@@ -51,7 +51,7 @@ A single agent-issued action that drives a session: sending text and keys, typin
 _Avoid_: Command (reserved for the CLI/daemon request envelope), event, action.
 
 **Key notation**:
-The vim-style syntax `send` accepts: literal text mixed with `<…>` key tokens such as `<CR>`, `<Esc>`, `<C-x>`, `<lt>`. `press` key tokens also accept tmux and Playwright spellings.
+The vim-style syntax `send` accepts: literal text mixed with `<…>` key tokens such as `<CR>`, `<Esc>`, `<C-x>`, `<lt>`. `press` takes one such key per argument, with the brackets optional (`C-x`, `S-Tab`).
 _Avoid_: Key string, escape syntax, key codes.
 
 **Observe flags**:

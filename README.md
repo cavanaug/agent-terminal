@@ -133,7 +133,7 @@ agent-terminal send 'ls -la' '<CR>'                   # = send 'ls -la<CR>' (no 
 agent-terminal type 'if a < b { x = "C:\new" }'       # arrives exactly as written
 agent-terminal press Enter
 agent-terminal press C-c
-agent-terminal press Tab Tab Enter                    # same as: press 'Tab Tab Enter'
+agent-terminal press Tab Tab Enter                    # one key per argument
 agent-terminal press Down --repeat 5 --delay 50
 agent-terminal click 10 4                             # row 10, column 4 (0-indexed)
 agent-terminal click @e3                              # element ref from snapshot --elements
@@ -161,9 +161,9 @@ key. Names and modifiers are case-insensitive.
 - A `<` that doesn't form a token (`a < b`) is plain text; a well-formed token
   with an unknown name (`<Foo>`) is an error (`UNKNOWN_KEY`) with a suggestion.
 - `<C-a>` equals `<C-A>`; `<M-a>` differs from `<M-A>` (Alt+Shift+a).
-- `press` also accepts tmux (`C-x`, `M-Left`), Playwright (`Control+Shift+ArrowUp`,
-  `Ctrl+c`, `Control++`) and dash-word (`Ctrl-c`, `Shift-Tab`) spellings, bare
-  names (`Enter`, `ArrowUp`, `Plus`) and single characters (`q`, `:`).
+- `press` takes one key per argument in the same notation, with the brackets
+  optional: `press Enter C-c S-Tab '<C-S-Up>' q`. Other spellings such as
+  `Ctrl+c` or `ArrowUp` are rejected with the notation form as the hint.
 - Combinations a classic terminal can't distinguish — `C-S-c`, `S-Enter`,
   `C-Enter`, `C-Tab`, `C-1`, `S-1`, `S-Space`, anything with Super — fail with
   `UNSUPPORTED_KEY` unless the program enabled the kitty keyboard protocol or

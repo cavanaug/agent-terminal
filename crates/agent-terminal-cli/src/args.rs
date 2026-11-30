@@ -118,18 +118,19 @@ Examples:
     )]
     Type(TypeArgs),
 
-    /// Press keys: `press Tab Tab Enter`, `press C-c`, `press Control+Shift+Up`
+    /// Press keys, one per argument: `press Tab Tab Enter`, `press C-c`, `press S-Tab`
     #[command(after_help = "\
-Keys: names (Enter Tab Esc BS Up Down PageUp Home F1…F12 Space), single
-characters (a : /), with modifiers as C-x / M-x / S-Tab (tmux), <C-x> (vim)
-or Control+Alt+Shift+Super+KEY (Playwright). Each argument may hold several
-keys separated by spaces. Combinations the program cannot distinguish in its
-current keyboard mode (e.g. C-S-c without the kitty protocol) are an error.
+Each argument is one key in vim notation (the same as inside <…> for send;
+the brackets are optional): Enter Tab Esc BS Up Down PageUp Home F1…F12 Space,
+a single character (a : /), or a key with modifiers C- (ctrl), M- (alt),
+S- (shift), D- (super): C-c, M-x, S-Tab, C-S-Up. Combinations the program
+cannot distinguish in its current keyboard mode (e.g. C-S-c without the kitty
+protocol) are an error.
 
 Examples:
   agent-terminal press Enter
   agent-terminal press Down --repeat 3 --until-change
-  agent-terminal press 'C-x m' --delay 100")]
+  agent-terminal press C-x m --delay 100")]
     Press(PressArgs),
 
     /// Click a cell, an element (@eN) or on-screen text
@@ -494,7 +495,7 @@ pub struct TypeArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct PressArgs {
-    /// Keys to press, in order (e.g. Enter, C-c, "Tab Tab", Control+Shift+Up)
+    /// Keys to press, one per argument, in order (e.g. Enter, C-c, S-Tab, <C-S-Up>)
     #[arg(required = true, num_args = 1.., value_name = "KEY")]
     pub keys: Vec<String>,
 

@@ -4,8 +4,9 @@
 //!
 //! - the [`Key`] / [`Input`] model,
 //! - [`parse_notation`]: vim-style notation used by `send` (`"ihello<Esc>:wq<CR>"`),
-//! - [`parse_key_token`] / [`parse_press_args`]: key tokens used by `press`
-//!   (`Enter`, `C-x`, `<C-x>`, `Control+Shift+ArrowUp`),
+//! - [`parse_key_token`] / [`parse_press_args`]: one key per `press`
+//!   argument, in the same notation with optional brackets (`Enter`, `C-x`,
+//!   `<C-S-Up>`),
 //! - [`encode_key`] / [`encode_inputs`]: bytes for the program's current
 //!   [`KeyboardModes`] (legacy, xterm modifyOtherKeys, kitty "disambiguate"),
 //! - [`encode_literal_text`]: text for `type`, with bracketed paste.
@@ -265,7 +266,7 @@ pub enum KeyError {
     },
     /// A valid key that cannot be encoded in the program's keyboard mode.
     UnsupportedCombination { key: String, reason: String },
-    /// A syntactically invalid token (e.g. `Hyper+x`, `a+b`, `Control+`).
+    /// A syntactically invalid token (e.g. `C-`, `Tab Tab`, `Ctrl+x`).
     InvalidToken { token: String, reason: String },
     /// No keys / no input given.
     Empty,
@@ -308,7 +309,8 @@ impl KeyError {
                     .to_string(),
             ),
             KeyError::InvalidToken { .. } => Some(
-                "Keys look like `Enter`, `C-x`, `<C-x>` or `Control+Shift+ArrowUp`.".to_string(),
+                "Keys use vim notation, one per argument: `Enter`, `C-x`, `S-Tab`, `C-S-Up`."
+                    .to_string(),
             ),
             KeyError::Empty => Some("Give at least one key, e.g. `press Enter`.".to_string()),
         }

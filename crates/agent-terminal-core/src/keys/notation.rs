@@ -81,7 +81,7 @@ fn try_token(rest: &str) -> Result<Option<(usize, Input)>, KeyError> {
         }
     }
     let (mods, name) = split_mods(content);
-    let Some(key) = resolve(name, false, token)? else {
+    let Some(key) = resolve(name, token)? else {
         // Modifiers followed by something that is not a key name (`<C-12>`,
         // `<C-S->`, `<C->`) are a malformed key, not literal text.
         if !mods.is_empty() || is_bare_mod(name) {
@@ -350,7 +350,7 @@ mod tests {
             parse_notation("<F13>"),
             Err(KeyError::UnknownKey { .. })
         ));
-        // press-only names are not notation names
+        // browser-style names are not key names
         assert!(matches!(
             parse_notation("<ArrowUp>"),
             Err(KeyError::UnknownKey { .. })

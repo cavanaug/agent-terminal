@@ -47,13 +47,8 @@ const NAMES: &[&str] = &[
     "Nul",
 ];
 
-/// Extra names accepted by `press` tokens only.
-const PRESS_NAMES: &[&str] = &["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Plus"];
-
 /// Look up a multi-character key name (case-insensitive).
-///
-/// `press` enables the press-only names (`ArrowUp`…, `Plus`).
-pub(super) fn lookup(name: &str, press: bool) -> Option<Key> {
+pub(super) fn lookup(name: &str) -> Option<Key> {
     let lower = name.to_ascii_lowercase();
     let code = match lower.as_str() {
         "cr" | "enter" | "return" | "nl" => KeyCode::Enter,
@@ -84,11 +79,6 @@ pub(super) fn lookup(name: &str, press: bool) -> Option<Key> {
                 },
             ))
         }
-        "arrowup" if press => KeyCode::Up,
-        "arrowdown" if press => KeyCode::Down,
-        "arrowleft" if press => KeyCode::Left,
-        "arrowright" if press => KeyCode::Right,
-        "plus" if press => KeyCode::Char('+'),
         _ => {
             let digits = lower.strip_prefix('f')?;
             if digits.is_empty()
@@ -165,16 +155,16 @@ pub(super) fn with_mods(key: Key, mods: Mods) -> Key {
 /// Returns `Ok(None)` if `name` is not syntactically a key name (so the
 /// caller may treat it as literal text), and `UnknownKey` (with `token` as the
 /// reported token) for a well-formed but unknown word.
-pub(super) fn resolve(name: &str, press: bool, token: &str) -> Result<Option<Key>, KeyError> {
+pub(super) fn resolve(name: &str, token: &str) -> Result<Option<Key>, KeyError> {
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
         (None, _) => Ok(None),
         (Some(c), None) => Ok(Some(Key::char(c))),
-        _ if is_word(name) => match lookup(name, press) {
+        _ if is_word(name) => match lookup(name) {
             Some(key) => Ok(Some(key)),
             None => Err(KeyError::UnknownKey {
                 token: token.to_string(),
-                suggestion: suggest(name, press),
+                suggestion: suggest(name),
             }),
         },
         _ => Ok(None),
@@ -183,13 +173,24 @@ pub(super) fn resolve(name: &str, press: bool, token: &str) -> Result<Option<Key
 
 /// Closest known name to `name` (case-insensitive edit distance ≤ 2 and at
 /// most half the length of `name`, so short garbage is not "corrected").
-pub(super) fn suggest(name: &str, press: bool) -> Option<String> {
+/// Browser-style names map to their notation names (`ArrowUp` → `Up`,
+/// `Plus` → `+`).
+pub(super) fn suggest(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
+    if let Some(dir) = lower.strip_prefix("arrow") {
+        if let Some(key) = ["Up", "Down", "Left", "Right"]
+            .iter()
+            .find(|d| d.eq_ignore_ascii_case(dir))
+        {
+            return Some(key.to_string());
+        }
+    }
+    if lower == "plus" {
+        return Some("+".to_string());
+    }
     let len = lower.chars().count();
-    let extra: &[&str] = if press { PRESS_NAMES } else { &[] };
     NAMES
         .iter()
-        .chain(extra)
         .map(|cand| (levenshtein(&lower, &cand.to_ascii_lowercase()), *cand))
         .filter(|(d, _)| *d <= 2 && 2 * d <= len)
         .min_by_key(|(d, _)| *d)
@@ -216,17 +217,16 @@ mod tests {
 
     #[test]
     fn lookup_names() {
-        assert_eq!(lookup("CR", false), Some(Key::plain(KeyCode::Enter)));
-        assert_eq!(lookup("nl", false), Some(Key::plain(KeyCode::Enter)));
-        assert_eq!(lookup("PGDN", false), Some(Key::plain(KeyCode::PageDown)));
-        assert_eq!(lookup("f12", false), Some(Key::plain(KeyCode::F(12))));
-        assert_eq!(lookup("F13", false), None);
-        assert_eq!(lookup("F0", false), None);
-        assert_eq!(lookup("F01", false), None);
-        assert_eq!(lookup("ArrowUp", false), None);
-        assert_eq!(lookup("ArrowUp", true), Some(Key::plain(KeyCode::Up)));
-        assert_eq!(lookup("Plus", true), Some(Key::char('+')));
-        let nul = lookup("Nul", false).unwrap();
+        assert_eq!(lookup("CR"), Some(Key::plain(KeyCode::Enter)));
+        assert_eq!(lookup("nl"), Some(Key::plain(KeyCode::Enter)));
+        assert_eq!(lookup("PGDN"), Some(Key::plain(KeyCode::PageDown)));
+        assert_eq!(lookup("f12"), Some(Key::plain(KeyCode::F(12))));
+        assert_eq!(lookup("F13"), None);
+        assert_eq!(lookup("F0"), None);
+        assert_eq!(lookup("F01"), None);
+        assert_eq!(lookup("ArrowUp"), None);
+        assert_eq!(lookup("Plus"), None);
+        let nul = lookup("Nul").unwrap();
         assert_eq!(nul.code, KeyCode::Char('@'));
         assert!(nul.mods.ctrl);
     }
@@ -252,10 +252,11 @@ mod tests {
 
     #[test]
     fn suggestions() {
-        assert_eq!(suggest("Esx", false).as_deref(), Some("Esc"));
-        assert_eq!(suggest("Entr", false).as_deref(), Some("Enter"));
-        assert_eq!(suggest("Backspce", false).as_deref(), Some("Backspace"));
-        assert_eq!(suggest("Foo", false), None);
-        assert_eq!(suggest("ArowUp", true).as_deref(), Some("ArrowUp"));
+        assert_eq!(suggest("Esx").as_deref(), Some("Esc"));
+        assert_eq!(suggest("Entr").as_deref(), Some("Enter"));
+        assert_eq!(suggest("Backspce").as_deref(), Some("Backspace"));
+        assert_eq!(suggest("Foo"), None);
+        assert_eq!(suggest("ArrowUp").as_deref(), Some("Up"));
+        assert_eq!(suggest("Plus").as_deref(), Some("+"));
     }
 }

@@ -201,8 +201,10 @@ fn unknown_and_unsupported_keys_are_rejected_and_nothing_is_written() {
     let err = sb.fails(2, &["press", "-s", "log", "C-S-c"]);
     assert!(err.starts_with("error[UNSUPPORTED_KEY]"), "{err}");
     assert!(err.contains("kitty"), "{err}");
-    let err = sb.fails(2, &["press", "-s", "log", "Hyper+x"]);
+    let err = sb.fails(2, &["press", "-s", "log", "Ctrl+x"]);
     assert!(err.starts_with("error[INVALID_INPUT]"), "{err}");
+    assert!(err.contains("C-x"), "{err}");
+    sb.fails(2, &["press", "-s", "log", "Tab Tab"]);
     sb.fails(2, &["press", "-s", "log", ":wq"]);
     assert_eq!(sb.received("log"), "", "nothing was written");
 }
@@ -217,7 +219,7 @@ fn press_delivers_exact_bytes() {
     sb.spawn_logger("a", "");
     sb.ok(&["press", "-s", "a", "Tab", "Tab", "Enter"]);
     sb.spawn_logger("b", "");
-    sb.ok(&["press", "-s", "b", "Tab Tab Enter"]);
+    sb.ok(&["press", "-s", "b", "<Tab>", "Tab", "CR"]);
     assert_eq!(sb.received("a"), "^I^I^M");
     assert_eq!(sb.received("b"), "^I^I^M");
 

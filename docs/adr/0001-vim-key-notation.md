@@ -20,9 +20,10 @@ notation very well: vim's (`<CR>`, `<Esc>`, `<C-w>`).
   token with an unknown name is an error with a suggestion; `<lt>` escapes.
 - `type` sends text exactly as given — no notation and no escape processing —
   with bracketed paste when the program enabled it.
-- `press` takes one key per token and accepts vim, tmux, Playwright and
-  dash-word spellings, so existing habits (`Ctrl+C`, `C-c`, `Enter`) keep
-  working.
+- `press` takes one key per argument in the same notation, with the angle
+  brackets optional (`press Enter C-c S-Tab`). There is one spelling for every
+  key; other tools' spellings (`Ctrl+C`, `ArrowUp`) are rejected with the
+  notation form in the error, rather than accepted as aliases.
 - One encoder (`agent_terminal_core::keys`) maps keys to bytes for the
   program's current keyboard mode: legacy xterm, modifyOtherKeys, or kitty
   "disambiguate". A key the mode cannot express fails with `UNSUPPORTED_KEY`;

@@ -417,9 +417,10 @@ mod tests {
     fn press_keys_repeat_and_one_chunk_per_key() {
         let plain = TerminalModes::default();
         assert_eq!(
-            encode_send(&keys(&["Tab Tab", "Enter"], 1), 0, &plain).unwrap(),
+            encode_send(&keys(&["Tab", "<Tab>", "Enter"], 1), 0, &plain).unwrap(),
             encode_send(&keys(&["Tab", "Tab", "Enter"], 1), 0, &plain).unwrap()
         );
+        assert!(encode_send(&keys(&["Tab Tab"], 1), 0, &plain).is_err());
         assert_eq!(
             joined(encode_send(&keys(&["Down"], 3), 0, &plain).unwrap()),
             b"\x1b[B\x1b[B\x1b[B"
@@ -428,7 +429,7 @@ mod tests {
             joined(encode_send(&keys(&["S-Tab"], 1), 0, &plain).unwrap()),
             b"\x1b[Z"
         );
-        let err = encode_send(&keys(&["Hyper+x"], 1), 0, &plain).unwrap_err();
+        let err = encode_send(&keys(&["Ctrl+x"], 1), 0, &plain).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
     }
 

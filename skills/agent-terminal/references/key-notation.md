@@ -87,35 +87,25 @@ These match vim and the bytes real terminals send:
 
 ```bash
 agent-terminal press Enter
-agent-terminal press Tab Tab Enter          # several keys
-agent-terminal press 'Tab Tab Enter'        # same: each argument is split on spaces
-agent-terminal press C-c                    # tmux style
-agent-terminal press '<C-c>'                # vim style
-agent-terminal press Ctrl+c                 # Playwright style
-agent-terminal press Control+Shift+ArrowUp
-agent-terminal press Shift-Tab              # dash-word style
+agent-terminal press Tab Tab Enter          # several keys, one per argument
+agent-terminal press C-c                    # = send '<C-c>'
+agent-terminal press '<C-c>'                # brackets are optional
+agent-terminal press S-Tab C-S-Up M-x
 agent-terminal press Down --repeat 10 --delay 30
 ```
 
-Every token is one key. Accepted forms:
+Each argument is exactly one key, written as it would appear inside `<…>` in
+`send`: `(MOD-)*NAME`, where MOD is `C`, `M`/`A`, `S` or `D` and NAME is a key
+name from the table above or a single character (`q`, `:`, `/`, `+`, `-`,
+`<`). `C--` is Ctrl + `-`.
 
-| Form | Examples |
-|---|---|
-| vim token | `<C-x>`, `<S-Tab>`, `<lt>`, `<ArrowUp>` |
-| tmux (single-letter modifiers `C M A S D` + `-`) | `C-x`, `M-x`, `S-Tab`, `C-M-x`, `C--` (Ctrl + `-`) |
-| Playwright (`+`-joined words) | `Control+X`, `Ctrl+c`, `Alt+f`, `Option+f`, `Meta+f`, `Shift+Tab`, `Super+k`, `Cmd+k`, `Command+k`, `Win+k` |
-| dash-word | `Ctrl-c`, `Shift-Tab`, `Control-Alt-Delete` |
-| bare name | every name in the table above, plus `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Plus` |
-| single character | `q`, `:`, `/`, `+`, `?` |
-
-- The `+` key: `Plus`, `+`, or a trailing `++` (`Control++` = Ctrl and `+`).
-- Errors, never guesses: unknown modifier (`Hyper+x`), two keys in one token
-  (`a+b`) and missing key (`Control+`, `C-`) are `INVALID_INPUT`; unknown
-  names and multi-character text (`:wq`) are `UNKNOWN_KEY` — the hint
-  suggests `send ':wq'` or `type ':wq'`.
+- Errors, never guesses: whitespace inside an argument (`'Tab Tab'`) and a
+  modifier without a key (`C-`) are `INVALID_INPUT`; unknown names and
+  multi-character text (`:wq`) are `UNKNOWN_KEY` — the hint suggests
+  `send ':wq'` or `type ':wq'`.
+- Spellings from other tools (`Ctrl+c`, `Shift-Tab`, `ArrowUp`, `Plus`) are
+  rejected; the error names the notation form (`C-c`, `S-Tab`, `Up`, `+`).
 - `--repeat N` repeats the whole list; at most 256 keys after expansion.
-- `ArrowUp`…`ArrowRight` and `Plus` are `press`-only names; in `send` use
-  `<Up>`…`<Right>` and `+`.
 
 ## How keys are encoded
 

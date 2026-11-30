@@ -760,14 +760,15 @@ mod tests {
         };
         assert_eq!(keys(&["Down"], 3).keys().unwrap().len(), 3);
         assert_eq!(
-            keys(&["Tab Enter"], 2).keys().unwrap(),
+            keys(&["Tab", "Enter"], 2).keys().unwrap(),
             keys(&["Tab", "Enter", "Tab", "Enter"], 1).keys().unwrap()
         );
+        assert!(keys(&["Tab Enter"], 1).keys().is_err());
         assert!(keys(&["a"], 256).keys().is_ok());
         assert!(keys(&["a"], 257).keys().is_err());
         assert!(keys(&["a"], 0).keys().is_err());
         assert_eq!(
-            keys(&["Hyper+x"], 1).check(0).unwrap_err().code,
+            keys(&["Ctrl+x"], 1).check(0).unwrap_err().code,
             crate::error::ErrorCode::InvalidInput
         );
     }
