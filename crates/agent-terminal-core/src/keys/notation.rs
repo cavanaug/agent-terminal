@@ -1,6 +1,6 @@
 //! Vim-style key notation used by `send`.
 
-use super::names::{is_word, resolve, split_mods, with_mods};
+use super::names::{is_bare_mod, is_word, resolve, split_mods, with_mods};
 use super::{Input, KeyError};
 
 /// Maximum length of a `<…>` token, including the angle brackets.
@@ -17,7 +17,9 @@ const MAX_TOKEN_CHARS: usize = 32;
 /// stays literal text.
 ///
 /// A well-formed token with an unknown NAME (`<Foo>`) is an
-/// [`KeyError::UnknownKey`] error rather than being typed literally.
+/// [`KeyError::UnknownKey`] error rather than being typed literally, as is a
+/// token whose modifiers are followed by something that is not a key name
+/// (`<C-12>`, `<C-S->`, `<C->`). `<C->>` is ctrl + `>`.
 /// Unmodified `<lt>`, `<gt>`, `<Bslash>` and `<Bar>` become literal text.
 /// Empty input is [`KeyError::Empty`].
 pub fn parse_notation(s: &str) -> Result<Vec<Input>, KeyError> {
@@ -69,8 +71,25 @@ fn try_token(rest: &str) -> Result<Option<(usize, Input)>, KeyError> {
         return Ok(None);
     }
     let token = &rest[..=close];
+    // `<C->>`: ctrl + '>' (the first '>' belongs to the name).
+    if content.ends_with('-') && rest[close + 1..].starts_with('>') {
+        let extended = &rest[1..close + 1];
+        let (mods, name) = split_mods(extended);
+        if !mods.is_empty() && name == ">" && rest[..close + 2].chars().count() <= MAX_TOKEN_CHARS {
+            let key = with_mods(super::Key::char('>'), mods);
+            return Ok(Some((close + 2, Input::Key(key))));
+        }
+    }
     let (mods, name) = split_mods(content);
     let Some(key) = resolve(name, false, token)? else {
+        // Modifiers followed by something that is not a key name (`<C-12>`,
+        // `<C-S->`, `<C->`) are a malformed key, not literal text.
+        if !mods.is_empty() || is_bare_mod(name) {
+            return Err(KeyError::UnknownKey {
+                token: token.to_string(),
+                suggestion: None,
+            });
+        }
         return Ok(None);
     };
     if mods.is_empty() && is_word(name) {
@@ -148,7 +167,7 @@ mod tests {
             "x<y",
             "<br/>",
             "<12>",
-            "<C->",
+            "<a-b c>",
         ] {
             assert_eq!(parse_notation(s).unwrap(), vec![text(s)], "{s:?}");
         }
@@ -336,6 +355,35 @@ mod tests {
             parse_notation("<ArrowUp>"),
             Err(KeyError::UnknownKey { .. })
         ));
+    }
+
+    #[test]
+    fn malformed_modifier_tokens_are_errors() {
+        for s in ["<C-12>", "<C-S->", "<C->", "<M-foo-bar>", "x<C-12>y"] {
+            let token = s.trim_start_matches('x').trim_end_matches('y');
+            assert_eq!(
+                parse_notation(s),
+                Err(KeyError::UnknownKey {
+                    token: token.into(),
+                    suggestion: None
+                }),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_gt() {
+        assert_eq!(
+            parse_notation("a<C->>b").unwrap(),
+            vec![
+                text("a"),
+                keym(KeyCode::Char('>'), true, false, false, false),
+                text("b")
+            ]
+        );
+        assert_eq!(one_key("<C-S->>"), one_key("<C-S-gt>"));
+        assert_eq!(one_key("<M->>"), one_key("<M-gt>"));
     }
 
     #[test]

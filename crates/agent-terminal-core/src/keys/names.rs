@@ -137,6 +137,15 @@ pub(super) fn split_mods(s: &str) -> (Mods, &str) {
     (mods, rest)
 }
 
+/// True for a lone single-letter modifier with its dash (`C-`, `s-`): a
+/// modifier with the key missing.
+pub(super) fn is_bare_mod(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2
+        && b[1] == b'-'
+        && matches!(b[0].to_ascii_lowercase(), b'c' | b's' | b'm' | b'a' | b'd')
+}
+
 /// Combine modifiers into a key, returning the normalized key.
 pub(super) fn with_mods(key: Key, mods: Mods) -> Key {
     Key::new(
