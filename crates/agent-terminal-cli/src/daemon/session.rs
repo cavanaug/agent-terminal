@@ -57,6 +57,9 @@ const READ_BUFFER_SIZE: usize = 64 * 1024;
 /// exits (a grandchild may keep the PTY open, so EOF is not guaranteed).
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// How often the reader wakes from `poll()` to check its stop flag.
+const READER_POLL_INTERVAL_MS: libc::c_int = 100;
+
 /// How long a client input write may wait for the PTY to accept it.
 const WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -269,7 +272,10 @@ struct Shared {
     status: Mutex<SessionStatus>,
     last_input_hash: Mutex<Option<String>>,
     reader_done: AtomicBool,
+    writer_done: AtomicBool,
     child_reaped: AtomicBool,
+    /// Set on close / TTL removal / drop: the reader exits at its next poll.
+    stop: AtomicBool,
 }
 
 impl Shared {
@@ -363,15 +369,20 @@ impl Session {
             status: Mutex::new(SessionStatus::Running),
             last_input_hash: Mutex::new(None),
             reader_done: AtomicBool::new(false),
+            writer_done: AtomicBool::new(false),
             child_reaped: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
         });
 
         let (writer_tx, writer_rx) = std_mpsc::channel::<WriteJob>();
         let tag = id.0.chars().take(8).collect::<String>();
 
-        spawn_thread(format!("pty-writer-{tag}"), move || {
-            writer_loop(writer, writer_rx)
-        })?;
+        {
+            let shared = shared.clone();
+            spawn_thread(format!("pty-writer-{tag}"), move || {
+                writer_loop(writer, writer_rx, &shared)
+            })?;
+        }
         {
             let shared = shared.clone();
             let replies = writer_tx.clone();
@@ -478,16 +489,20 @@ impl Session {
             return Ok(());
         }
         let (ack, done) = oneshot::channel();
-        self.writer_tx
+        if self
+            .writer_tx
             .send(WriteJob {
                 bytes,
                 ack: Some(ack),
             })
-            .map_err(|_| ApiError::write_failed("PTY writer has stopped"))?;
+            .is_err()
+        {
+            return Err(self.write_error("PTY writer has stopped"));
+        }
         match tokio::time::timeout(WRITE_ACK_TIMEOUT, done).await {
             Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(e))) => Err(ApiError::write_failed(&e)),
-            Ok(Err(_)) => Err(ApiError::write_failed("PTY writer has stopped")),
+            Ok(Ok(Err(e))) => Err(self.write_error(&e)),
+            Ok(Err(_)) => Err(self.write_error("PTY writer has stopped")),
             Err(_) => Err(ApiError::timeout(
                 format!(
                     "Timed out after {}ms writing input to session '{}'",
@@ -497,6 +512,23 @@ impl Session {
                 "The program is not reading its input; check it with 'agent-terminal snapshot'",
             )),
         }
+    }
+
+    /// A failed write after the child has gone is "the session exited", not
+    /// an I/O error (the exited status may not be published yet).
+    fn write_error(&self, detail: &str) -> ApiError {
+        if self.shared.child_reaped.load(Ordering::SeqCst) {
+            ApiError::session_exited(self.display_name(), "the process exited")
+        } else {
+            ApiError::write_failed(detail)
+        }
+    }
+
+    /// Stop the actor threads: the reader exits at its next poll (even if a
+    /// grandchild keeps the PTY open) and the writer once the last handle to
+    /// this session is dropped. Idempotent; does not signal the child.
+    pub fn stop_io(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
     }
 
     /// Resize the PTY (SIGWINCH to the child) and the emulator.
@@ -619,35 +651,39 @@ impl Session {
 }
 
 /// Observation API for the CLI layer (act-and-observe, `wait`, `ls`).
-/// Not all of it is wired into the current request handlers yet.
-#[allow(dead_code)]
 impl Session {
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
 
     /// Current change generation.
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub fn generation(&self) -> u64 {
         *self.shared.generation.borrow()
     }
 
     /// When the terminal state last changed.
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub fn last_change_at(&self) -> Instant {
         *lock(&self.shared.last_change_at)
     }
 
     /// Screen hash captured immediately before the most recent input write.
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub fn last_input_hash(&self) -> Option<String> {
         lock(&self.shared.last_input_hash).clone()
     }
 
     /// Run `f` against the live emulator. Keep `f` short and synchronous: the
     /// reader thread is blocked while it runs.
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub fn with_screen<R>(&self, f: impl FnOnce(&TerminalEmulator) -> R) -> R {
         f(&lock(&self.shared.screen).emulator)
     }
 
     /// Write one buffer of input atomically. See [`Session::write_input`].
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub async fn write_bytes(&self, bytes: &[u8]) -> Result<(), ApiError> {
         self.write_input(&[bytes.to_vec()], Duration::ZERO).await
     }
@@ -655,6 +691,7 @@ impl Session {
     /// Wait until `check` yields a value, re-evaluating after every change
     /// and on the [`SAFETY_TICK`]. Returns `None` once `deadline` passes (after
     /// one final check).
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub async fn wait_until<T>(
         &self,
         deadline: Instant,
@@ -673,6 +710,7 @@ impl Session {
     }
 
     /// Wait for the process to exit; returns the exit status, or `None` on timeout.
+    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
     pub async fn wait_exit(&self, deadline: Instant) -> Option<SessionStatus> {
         self.wait_until(deadline, |s| {
             let status = s.status();
@@ -684,8 +722,14 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop_io();
         // Safety net (e.g. manager dropped without kill): never leave a child
         // running unsupervised. Non-blocking; the waiter thread reaps it.
+        //
+        // TOCTOU: the waiter may reap the child between the load and the
+        // signal. The group is then empty and its pgid could in theory be
+        // reused, but only by a new process that makes itself a group leader
+        // with exactly that id within this window - accepted as negligible.
         if let Some(pid) = self.pid {
             if !self.shared.child_reaped.load(Ordering::SeqCst) {
                 pty::signal_group(pid, libc::SIGKILL);
@@ -702,17 +746,36 @@ fn spawn_thread(name: String, f: impl FnOnce() + Send + 'static) -> Result<(), A
         .map_err(|e| ApiError::internal(format!("Failed to start session thread: {e}")))
 }
 
-fn reader_loop(
-    mut reader: Box<dyn std::io::Read + Send>,
-    shared: &Shared,
-    replies: &std_mpsc::Sender<WriteJob>,
-) {
+fn reader_loop(mut reader: std::fs::File, shared: &Shared, replies: &std_mpsc::Sender<WriteJob>) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
     let mut buf = vec![0u8; READ_BUFFER_SIZE];
-    loop {
+    while !shared.stop.load(Ordering::SeqCst) {
+        let mut pfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for an fd owned by `reader`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, READER_POLL_INTERVAL_MS) };
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            break;
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => shared.ingest(&buf[..n], replies),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             // EIO is how Linux reports "slave closed" on a PTY master.
             Err(e) => {
                 debug!("PTY reader stopped: {}", e);
@@ -723,7 +786,11 @@ fn reader_loop(
     shared.reader_done.store(true, Ordering::SeqCst);
 }
 
-fn writer_loop(mut writer: Box<dyn std::io::Write + Send>, rx: std_mpsc::Receiver<WriteJob>) {
+fn writer_loop(
+    mut writer: Box<dyn std::io::Write + Send>,
+    rx: std_mpsc::Receiver<WriteJob>,
+    shared: &Shared,
+) {
     while let Ok(job) = rx.recv() {
         let result = writer
             .write_all(&job.bytes)
@@ -737,7 +804,16 @@ fn writer_loop(mut writer: Box<dyn std::io::Write + Send>, rx: std_mpsc::Receive
             break;
         }
     }
+    shared.writer_done.store(true, Ordering::SeqCst);
     debug!("PTY writer exiting");
+}
+
+fn wait_reader_done(shared: &Shared, grace: Duration) -> bool {
+    let until = Instant::now() + grace;
+    while !shared.reader_done.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared.reader_done.load(Ordering::SeqCst)
 }
 
 fn waiter_loop(mut child: Box<dyn Child + Send + Sync>, pid: Option<u32>, shared: &Shared) {
@@ -746,9 +822,19 @@ fn waiter_loop(mut child: Box<dyn Child + Send + Sync>, pid: Option<u32>, shared
         None => pty::wait_child_blocking(child.as_mut()),
     };
     shared.child_reaped.store(true, Ordering::SeqCst);
-    let until = Instant::now() + EXIT_DRAIN_GRACE;
-    while !shared.reader_done.load(Ordering::SeqCst) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
+    if !wait_reader_done(shared, EXIT_DRAIN_GRACE) {
+        if let Some(pid) = pid {
+            // Something still holds the PTY open: background processes the
+            // child left in its process group. Like a terminal closing, take
+            // them down so they don't leak. (Processes that moved to another
+            // session are out of reach; `stop_io` ends the reader instead.)
+            debug!(
+                "PTY still open after child {} exited; killing its group",
+                pid
+            );
+            pty::signal_group_only(pid, libc::SIGKILL);
+            wait_reader_done(shared, EXIT_DRAIN_GRACE);
+        }
     }
     shared.mark_exited(exit);
 }
@@ -892,6 +978,7 @@ impl SessionManager {
             .remove(id)
             .ok_or_else(|| ApiError::session_not_found(&id.0))?;
         session.terminate().await;
+        session.stop_io();
         Ok(())
     }
 
@@ -900,7 +987,10 @@ impl SessionManager {
         let sessions: Vec<Arc<Session>> = self.write_map().drain().map(|(_, s)| s).collect();
         let mut tasks = tokio::task::JoinSet::new();
         for session in sessions {
-            tasks.spawn(async move { session.terminate().await });
+            tasks.spawn(async move {
+                session.terminate().await;
+                session.stop_io();
+            });
         }
         while tasks.join_next().await.is_some() {}
     }
@@ -984,6 +1074,7 @@ impl SessionManager {
                     id,
                     s.display_name()
                 );
+                s.stop_io();
                 false
             }
             _ => true,
@@ -1164,6 +1255,8 @@ mod tests {
         assert_eq!(err.code, ErrorCode::SessionExited);
         let err = manager.resize_session(&id, 100, 30).unwrap_err();
         assert_eq!(err.code, ErrorCode::SessionExited);
+        // A write that fails after the child is gone reports SESSION_EXITED.
+        assert_eq!(session.write_error("EIO").code, ErrorCode::SessionExited);
     }
 
     #[tokio::test]
@@ -1214,6 +1307,128 @@ mod tests {
             "child {pid} should be reaped"
         );
         let _ = pid;
+    }
+
+    /// Linux: true while `pid` exists and is not a zombie.
+    #[cfg(target_os = "linux")]
+    fn process_running(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().next())
+                .is_some_and(|state| state != "Z"),
+            Err(_) => false,
+        }
+    }
+
+    fn background_pid(session: &Session) -> i32 {
+        let text = session.with_screen(|t| t.get_text());
+        text.split("bg=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("no bg pid on screen: {text:?}"))
+    }
+
+    async fn eventually(timeout_ms: u64, mut f: impl FnMut() -> bool) -> bool {
+        let until = deadline(timeout_ms);
+        while Instant::now() < until {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        f()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn background_job_holding_the_pty_is_killed_after_exit() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(
+                // Ignoring SIGHUP means the kernel's hangup on exit can't
+                // kill it; only the waiter's group SIGKILL can.
+                &[
+                    "sh",
+                    "-c",
+                    "trap '' HUP; sleep 100 & echo \"bg=$!\"; exit 0",
+                ],
+                None,
+            ))
+            .await
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(wait_text(&session, "bg=").await);
+        let bg = background_pid(&session);
+        let status = session.wait_exit(deadline(5000)).await.expect("exits");
+        assert_eq!(status.describe(), "exit code 0");
+        let shared = session.shared.clone();
+        assert!(
+            eventually(2000, || shared.reader_done.load(Ordering::SeqCst)).await,
+            "reader must end once the background job is gone"
+        );
+        assert!(
+            eventually(2000, || !process_running(bg)).await,
+            "background sleep {bg} leaked"
+        );
+        manager.kill_session(&id).await.unwrap();
+        drop(session);
+        assert!(eventually(2000, || shared.writer_done.load(Ordering::SeqCst)).await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn close_releases_threads_even_if_a_detached_process_holds_the_pty() {
+        let manager = SessionManager::new();
+        let id = manager
+            .create_session(opts(
+                &[
+                    "sh",
+                    "-c",
+                    "setsid sleep 100 & sleep 0.3; echo \"bg=$!\"; exit 0",
+                ],
+                None,
+            ))
+            .await
+            .unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(wait_text(&session, "bg=").await);
+        let bg = background_pid(&session);
+        session.wait_exit(deadline(5000)).await.expect("exits");
+        let shared = session.shared.clone();
+        // The detached sleep is in another session: out of reach of killpg,
+        // so the PTY stays open and the reader keeps running...
+        assert!(!shared.reader_done.load(Ordering::SeqCst));
+
+        // ...until the session is closed.
+        manager.kill_session(&id).await.unwrap();
+        drop(session);
+        let ended = eventually(2000, || {
+            shared.reader_done.load(Ordering::SeqCst) && shared.writer_done.load(Ordering::SeqCst)
+        })
+        .await;
+        // SAFETY: killing the test's own leftover process.
+        unsafe { libc::kill(bg, libc::SIGKILL) };
+        assert!(ended, "reader/writer threads must end on close");
+    }
+
+    #[tokio::test]
+    async fn ttl_removal_stops_session_io() {
+        let manager = SessionManager::new().with_exited_ttl(Duration::ZERO);
+        let id = manager.create_session(opts(&["true"], None)).await.unwrap();
+        let session = manager.get(&id).unwrap();
+        session.wait_exit(deadline(5000)).await.expect("exits");
+        assert_eq!(manager.remove_expired(), 1);
+        assert!(session.shared.stop.load(Ordering::SeqCst));
+        let shared = session.shared.clone();
+        drop(session);
+        assert!(
+            eventually(2000, || shared.reader_done.load(Ordering::SeqCst)
+                && shared.writer_done.load(Ordering::SeqCst))
+            .await
+        );
     }
 
     #[tokio::test]

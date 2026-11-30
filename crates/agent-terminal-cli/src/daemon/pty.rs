@@ -4,7 +4,9 @@
 //! The session actor that continuously reads the PTY lives in
 //! [`crate::daemon::session`]; this module has no async code.
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -38,7 +40,9 @@ impl From<TermSize> for PtySize {
 pub struct SpawnedPty {
     pub master: Box<dyn MasterPty + Send>,
     pub child: Box<dyn Child + Send + Sync>,
-    pub reader: Box<dyn Read + Send>,
+    /// A private dup of the master fd, so the reader can `poll()` it and be
+    /// stopped independently of other handles.
+    pub reader: File,
     pub writer: Box<dyn Write + Send>,
     pub pid: Option<u32>,
 }
@@ -79,10 +83,18 @@ pub fn spawn_pty(
         .context("Failed to spawn command")?;
     drop(pair.slave);
 
-    let reader = pair
+    let master_fd = pair
         .master
-        .try_clone_reader()
-        .context("Failed to clone PTY reader")?;
+        .as_raw_fd()
+        .context("PTY master has no file descriptor")?;
+    // SAFETY: duplicating a valid fd owned by `pair.master`; the new fd is
+    // owned exclusively by the returned File.
+    let dup = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error()).context("Failed to dup PTY master");
+    }
+    // SAFETY: `dup` is a fresh, valid fd we own.
+    let reader = File::from(unsafe { OwnedFd::from_raw_fd(dup) });
     let writer = pair
         .master
         .take_writer()
@@ -173,8 +185,24 @@ pub fn signal_group(pid: u32, signal: libc::c_int) {
     }
 }
 
+/// Send `signal` to the process group `pgid` only - never to a lone pid.
+/// Safe to use after the group leader has been reaped: a pgid cannot be
+/// reused while any member of the group is alive.
+pub fn signal_group_only(pgid: u32, signal: libc::c_int) {
+    let pgid = pgid as libc::pid_t;
+    if pgid > 0 {
+        // SAFETY: plain signal delivery to a positive process-group id.
+        unsafe {
+            libc::killpg(pgid, signal);
+        }
+    }
+}
+
 /// Escalation used to stop a session: SIGHUP, then SIGTERM after 100 ms, then
-/// SIGKILL after another 400 ms.
+/// SIGKILL after another 400 ms. The last entry's 2000 ms is not a delay
+/// before another signal but the grace period for the kernel to deliver
+/// SIGKILL and for the waiter thread to reap the child; if it is still not
+/// reaped after that (e.g. stuck in uninterruptible sleep) we log and give up.
 pub const KILL_ESCALATION: [(libc::c_int, Duration); 3] = [
     (libc::SIGHUP, Duration::from_millis(100)),
     (libc::SIGTERM, Duration::from_millis(400)),
@@ -217,6 +245,7 @@ pub fn signal_name(signal: libc::c_int) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     fn path_env() -> Vec<(String, String)> {
         vec![(
@@ -225,7 +254,7 @@ mod tests {
         )]
     }
 
-    fn read_until(reader: &mut Box<dyn Read + Send>, needle: &str) -> String {
+    fn read_until(reader: &mut File, needle: &str) -> String {
         let mut out = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
