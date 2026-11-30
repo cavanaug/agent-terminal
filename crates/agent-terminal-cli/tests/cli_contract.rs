@@ -281,6 +281,30 @@ fn session_resolution_and_naming_exit_codes() {
     );
 }
 
+/// Slow (~32 s): a wait longer than the default 30 s is the daemon's own
+/// TIMEOUT, not the client giving up first.
+#[test]
+#[ignore]
+fn wait_honours_timeout_beyond_30s() {
+    let sb = Sandbox::new();
+    sb.spawn("live", "sleep 120");
+    let start = Instant::now();
+    let out = sb.run(&["wait", "-s", "live", "-t", "32000", "never-appears"]);
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).starts_with("error[TIMEOUT]: "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("No response from daemon"),
+        "client-side timeout: {}",
+        stderr(&out)
+    );
+    assert!(elapsed >= Duration::from_secs(32), "{elapsed:?}");
+}
+
 #[test]
 fn timeout_and_session_exited_exit_codes() {
     let sb = Sandbox::new();
