@@ -90,7 +90,34 @@ pub fn spawn_daemon_process(paths: &RuntimePaths) -> std::io::Result<std::proces
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handshake {
     Compatible,
-    Mismatch { protocol: u32, running: usize },
+    Mismatch {
+        protocol: u32,
+        running: usize,
+    },
+    /// A daemon from before protocol versioning: it does not understand
+    /// `Hello`. `running` is its running-session count, if it could be read.
+    Legacy {
+        running: Option<usize>,
+    },
+}
+
+/// Hint for a pre-versioning daemon, which is never stopped automatically.
+pub const LEGACY_DAEMON_HINT: &str = "an older agent-terminal daemon is running; run `<old binary> stop` or `pkill -f 'agent-terminal daemon'`";
+
+/// `PROTOCOL_MISMATCH` for a daemon that predates `Hello`.
+fn legacy_daemon_error(paths: &RuntimePaths, running: Option<usize>) -> ApiError {
+    let sessions = match running {
+        Some(n) => format!(" and has {n} running session(s)"),
+        None => String::new(),
+    };
+    ApiError::new(
+        ErrorCode::ProtocolMismatch,
+        format!(
+            "The daemon at {} is from an older agent-terminal release (it does not answer the version handshake){sessions}",
+            paths.socket.display()
+        ),
+        Some(LEGACY_DAEMON_HINT.to_string()),
+    )
 }
 
 /// Client for communicating with the daemon.
@@ -124,6 +151,7 @@ impl DaemonClient {
         let mut client = Self::connect_or_start(paths, starter).await?;
         match client.handshake().await? {
             Handshake::Compatible => return Ok(client),
+            Handshake::Legacy { running } => return Err(legacy_daemon_error(paths, running)),
             Handshake::Mismatch { protocol, running } if running > 0 => {
                 return Err(ApiError::protocol_mismatch(
                     PROTOCOL_VERSION,
@@ -148,6 +176,7 @@ impl DaemonClient {
                 protocol,
                 running,
             )),
+            Handshake::Legacy { running } => Err(legacy_daemon_error(paths, running)),
         }
     }
 
@@ -173,15 +202,17 @@ impl DaemonClient {
         Ok(Self::from_stream(stream))
     }
 
-    /// Send `Hello` and classify the reply.
+    /// Send `Hello` and classify the reply. Transport failures are errors;
+    /// any reply that is not a v1 `Hello` (an error envelope, an old error
+    /// code, unparseable JSON) means a pre-versioning daemon.
     async fn handshake(&mut self) -> Result<Handshake, ApiError> {
-        let hello = self
-            .request_with_timeout(
+        let raw = self
+            .request_raw(
                 Request::new(uuid::Uuid::new_v4().to_string(), Command::Hello),
                 DEFAULT_REQUEST_TIMEOUT,
             )
-            .await;
-        match hello {
+            .await?;
+        match serde_json::from_str::<Response>(&raw) {
             Ok(Response {
                 data:
                     Some(ResponseData::Hello {
@@ -193,36 +224,34 @@ impl DaemonClient {
             } else {
                 Handshake::Mismatch { protocol, running }
             }),
+            // Our own daemon at its connection limit.
             Ok(Response {
                 error: Some(err), ..
             }) if err.code == ErrorCode::DaemonUnavailable => Err(err),
-            // A pre-versioning daemon rejects or mis-parses `Hello`; ask it
-            // how many sessions it has with a command every version knows.
-            _ => {
-                let running = self.legacy_running_sessions().await?;
-                Ok(Handshake::Mismatch {
-                    protocol: 0,
-                    running,
-                })
-            }
+            _ => Ok(Handshake::Legacy {
+                running: self.legacy_running_sessions().await,
+            }),
         }
     }
 
-    async fn legacy_running_sessions(&mut self) -> Result<usize, ApiError> {
+    /// Ask a pre-versioning daemon how many sessions it runs, with a
+    /// read-only command every version knows. `None` if it cannot say.
+    async fn legacy_running_sessions(&mut self) -> Option<usize> {
         let response = self
             .request_with_timeout(
                 Request::new(uuid::Uuid::new_v4().to_string(), Command::ListSessions),
                 DEFAULT_REQUEST_TIMEOUT,
             )
-            .await?;
+            .await
+            .ok()?;
         match response.data {
-            Some(ResponseData::Sessions { sessions }) => Ok(sessions
-                .iter()
-                .filter(|s| s.status == SessionStatusKind::Running)
-                .count()),
-            _ => Err(ApiError::daemon_unavailable(
-                "The running daemon speaks an unknown protocol and could not list its sessions",
-            )),
+            Some(ResponseData::Sessions { sessions }) => Some(
+                sessions
+                    .iter()
+                    .filter(|s| s.status == SessionStatusKind::Running)
+                    .count(),
+            ),
+            _ => None,
         }
     }
 
@@ -267,6 +296,18 @@ impl DaemonClient {
         request: Request,
         timeout: Duration,
     ) -> Result<Response, ApiError> {
+        let line = self.request_raw(request, timeout).await?;
+        serde_json::from_str(&line).map_err(|e| {
+            ApiError::daemon_unavailable(format!("Unreadable response from daemon: {e}"))
+        })
+    }
+
+    /// Send a request and return the raw response line.
+    async fn request_raw(
+        &mut self,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<String, ApiError> {
         let mut line = serde_json::to_string(&request)
             .map_err(|e| ApiError::internal(format!("Failed to serialize request: {e}")))?;
         line.push('\n');
@@ -300,10 +341,7 @@ impl DaemonClient {
             ));
         }
         debug!("Received: {}", response_line.trim());
-
-        serde_json::from_str(&response_line).map_err(|e| {
-            ApiError::daemon_unavailable(format!("Unreadable response from daemon: {e}"))
-        })
+        Ok(response_line)
     }
 }
 
@@ -479,6 +517,84 @@ mod tests {
             }
         });
         seen
+    }
+
+    /// A pre-versioning daemon: answers every line with `reply(action)` (raw
+    /// JSON) and records the actions it saw. Never removes its socket.
+    async fn legacy_daemon(
+        paths: &RuntimePaths,
+        reply: fn(&str) -> String,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    let action = value["command"]["action"].as_str().unwrap().to_string();
+                    seen2.lock().unwrap().push(action.clone());
+                    let mut out = reply(&action);
+                    out.push('\n');
+                    stream.get_mut().write_all(out.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        seen
+    }
+
+    #[tokio::test]
+    async fn legacy_daemon_without_session_counts_is_a_mismatch_and_is_not_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        // The old daemon rejects `hello` (and, here, everything else) with
+        // its old envelope and an error code this client does not know.
+        let seen = legacy_daemon(&paths, |_| {
+            r#"{"id":"unknown","success":false,"error":{"code":"COMMAND_FAILED","message":"Invalid JSON request: unknown variant `hello`","suggestion":"x"}}"#.to_string()
+        })
+        .await;
+        let starter = |_: &RuntimePaths| -> std::io::Result<std::process::Child> {
+            panic!("must not start a daemon")
+        };
+        let err = DaemonClient::connect_with(&paths, &starter)
+            .await
+            .err()
+            .expect("legacy daemon must be refused");
+        assert_eq!(err.code, ErrorCode::ProtocolMismatch);
+        assert_eq!(err.suggestion.as_deref(), Some(LEGACY_DAEMON_HINT));
+        assert!(
+            err.message.contains("older agent-terminal release"),
+            "{}",
+            err.message
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["hello", "list_sessions"]);
+        assert!(paths.socket.exists(), "the old daemon is left running");
+    }
+
+    #[tokio::test]
+    async fn legacy_daemon_reports_its_running_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = temp_paths(dir.path());
+        let seen = legacy_daemon(&paths, |action| match action {
+            "list_sessions" => r#"{"id":"2","success":true,"data":{"type":"sessions","sessions":[{"id":"a","name":"x","command":["sh"],"created_at":"t"},{"id":"b","name":null,"command":["vim"],"created_at":"t"}]}}"#.to_string(),
+            _ => r#"{"id":"unknown","success":false,"error":{"code":"INVALID_INPUT","message":"Invalid JSON request","suggestion":"x"}}"#.to_string(),
+        })
+        .await;
+        let err = DaemonClient::connect_with(&paths, &no_start)
+            .await
+            .err()
+            .expect("legacy daemon must be refused");
+        assert_eq!(err.code, ErrorCode::ProtocolMismatch);
+        assert!(
+            err.message.contains("2 running session(s)"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.suggestion.as_deref(), Some(LEGACY_DAEMON_HINT));
+        assert!(!seen.lock().unwrap().contains(&"shutdown".to_string()));
     }
 
     #[tokio::test]

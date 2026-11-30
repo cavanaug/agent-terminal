@@ -546,7 +546,6 @@ fn diff_live_against_and_offline() {
         "baseline was not the --against file: {live}"
     );
 
-
     let after_file = sb.root.join("after.json");
     sb.ok(&[
         "snapshot",
