@@ -9,7 +9,9 @@ use super::{Key, KeyError, Mods};
 /// Accepted forms:
 /// - vim token `<C-x>`, `<lt>`;
 /// - tmux style `C-x`, `M-x`, `S-Tab`, `C-M-x` (single-letter modifiers
-///   `C`/`M`/`A`/`S`/`D`, case-insensitive, each followed by `-`);
+///   `C`/`M`/`A`/`S`/`D`, case-insensitive, each followed by `-`); the
+///   Playwright modifier words work with `-` too (`Ctrl-c`, `Shift-Tab`,
+///   `Control-Alt-Delete`);
 /// - Playwright style `Control+Shift+ArrowUp` with modifiers
 ///   `Control|Ctrl`, `Alt|Option|Meta`, `Shift`, `Super|Cmd|Command|Win`
 ///   (case-insensitive); `Plus` or a trailing `++` (`Control++`) is the `+` key;
@@ -46,22 +48,25 @@ pub fn parse_key_token(token: &str) -> Result<Key, KeyError> {
         };
     }
 
-    // tmux: C-x, S-Tab, C-M-x
-    let (mods, rest) = split_mods(token);
+    // tmux / dash style: C-x, S-Tab, C-M-x, Ctrl-c, Control-Shift-x
+    let (mods, rest) = split_dash_mods(token);
     if !mods.is_empty() {
         return match resolve(rest, true, token)? {
             Some(key) => Ok(with_mods(key, mods)),
             None => Err(invalid(format!("'{rest}' is not a key name"))),
         };
     }
-    if token.len() == 2
-        && token.ends_with('-')
-        && matches!(
-            token.as_bytes()[0].to_ascii_lowercase(),
-            b'c' | b's' | b'm' | b'a' | b'd'
-        )
-    {
-        return Err(invalid("modifier without a key".into()));
+    if let Some(prefix) = token.strip_suffix('-') {
+        if prefix.split('-').all(|part| dash_mod(part).is_some()) {
+            return Err(invalid("modifier without a key".into()));
+        }
+    }
+    if let Some((word, key)) = token.split_once('-') {
+        if is_word(word) && !key.is_empty() && !token.contains('+') {
+            return Err(invalid(format!(
+                "unknown modifier '{word}' (expected C, M, S, D, Ctrl, Alt, Shift or Super)"
+            )));
+        }
     }
 
     // Playwright: Control+Shift+x, Control++
@@ -131,6 +136,40 @@ fn parse_playwright(token: &str) -> Result<Key, KeyError> {
         Some(key) => Ok(with_mods(key, mods)),
         None => Err(invalid(format!("'{key_part}' is not a key name"))),
     }
+}
+
+/// Split leading dash-separated modifiers: single letters (`C`, `M`, `A`,
+/// `S`, `D`) or words (`Ctrl`, `Control`, `Alt`, `Shift`, `Super`, …), all
+/// case-insensitive. A modifier is consumed only when a non-empty key
+/// follows, so `C--` and `Ctrl--` are ctrl + `-`.
+fn split_dash_mods(token: &str) -> (Mods, &str) {
+    let mut mods = Mods::NONE;
+    let mut rest = token;
+    while let Some(i) = rest.get(1..).and_then(|r| r.find('-')).map(|i| i + 1) {
+        let after = &rest[i + 1..];
+        let Some(m) = dash_mod(&rest[..i]).filter(|_| !after.is_empty()) else {
+            break;
+        };
+        mods.ctrl |= m.ctrl;
+        mods.alt |= m.alt;
+        mods.shift |= m.shift;
+        mods.super_ |= m.super_;
+        rest = after;
+    }
+    (mods, rest)
+}
+
+/// A dash-style modifier: a single letter or a Playwright modifier word.
+fn dash_mod(part: &str) -> Option<Mods> {
+    let mut m = Mods::NONE;
+    match part.to_ascii_lowercase().as_str() {
+        "c" => m.ctrl = true,
+        "m" | "a" => m.alt = true,
+        "s" => m.shift = true,
+        "d" => m.super_ = true,
+        word => return playwright_mod(word),
+    }
+    Some(m)
 }
 
 fn playwright_mod(name: &str) -> Option<Mods> {
@@ -247,11 +286,29 @@ mod tests {
         assert_eq!(p("S-a"), Key::char('A'));
         assert_eq!(p("M-A"), k(KeyCode::Char('A'), false, true, false, false));
         invalid("C-");
+        invalid("C-S-");
+        invalid("Ctrl-");
         invalid("C-foo+bar");
         assert!(matches!(
             parse_key_token("C-Foo"),
             Err(KeyError::UnknownKey { .. })
         ));
+    }
+
+    #[test]
+    fn dash_style_word_modifiers() {
+        assert_eq!(p("Ctrl-c"), p("C-c"));
+        assert_eq!(p("ctrl-C"), p("C-c"));
+        assert_eq!(p("Control-x"), p("C-x"));
+        assert_eq!(p("Shift-Tab"), p("S-Tab"));
+        assert_eq!(p("SHIFT-tab"), p("S-Tab"));
+        assert_eq!(p("Alt-x"), p("M-x"));
+        assert_eq!(p("Option-x"), p("M-x"));
+        assert_eq!(p("Cmd-s"), p("D-s"));
+        assert_eq!(p("Control-Alt-Delete"), p("Ctrl+Alt+Delete"));
+        assert_eq!(p("Ctrl-S-x"), p("C-S-x"));
+        assert_eq!(p("Ctrl--"), p("C--"));
+        invalid("Hyper-x");
     }
 
     #[test]
@@ -275,6 +332,10 @@ mod tests {
         assert_eq!(p("Win+s"), p("D-s"));
         assert_eq!(p("Super+s"), p("D-s"));
         assert_eq!(p("Shift+a"), Key::char('A'));
+        assert_eq!(
+            p("Shift+1"),
+            k(KeyCode::Char('1'), false, false, true, false)
+        );
         assert_eq!(p("Shift+Tab"), p("S-Tab"));
         assert_eq!(
             p("Control++"),
