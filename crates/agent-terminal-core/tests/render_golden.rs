@@ -257,3 +257,125 @@ fn status_bar_is_not_button() {
     let elements = detect(&vt, &ClassifyContext::new());
     assert!(elements.is_empty(), "{elements:?}");
 }
+
+/// Tiny deterministic xorshift64* PRNG (no extra dependencies).
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+fn random_color(rng: &mut XorShift, base16: u8, base_bright: u8, ext: &str) -> Option<String> {
+    match rng.below(5) {
+        0 => Some(format!("{}", base16 + rng.below(8) as u8)),
+        1 => Some(format!("{}", base_bright + rng.below(8) as u8)),
+        2 => Some(format!("{ext};5;{}", rng.below(256))),
+        3 => Some(format!(
+            "{ext};2;{};{};{}",
+            rng.below(256),
+            rng.below(256),
+            rng.below(256)
+        )),
+        _ => None,
+    }
+}
+
+fn random_sgr(rng: &mut XorShift) -> String {
+    let mut codes = vec!["0".to_string()];
+    for (percent, code) in [(30, "1"), (15, "2"), (20, "3"), (20, "4"), (15, "7")] {
+        if rng.chance(percent) {
+            codes.push(code.to_string());
+        }
+    }
+    codes.extend(random_color(rng, 30, 90, "38"));
+    codes.extend(random_color(rng, 40, 100, "48"));
+    format!("\x1b[{}m", codes.join(";"))
+}
+
+/// Returns (text, display width) of a random grapheme.
+fn random_grapheme(rng: &mut XorShift) -> (&'static str, u16) {
+    const NARROW: &[&str] = &[
+        "a", "b", "Z", "0", "9", " ", " ", "-", "[", "]", "_", "#", "é", "ß", "─", "│",
+    ];
+    const WIDE: &[&str] = &["日", "本", "語", "确", "认", "한", "글", "🚀"];
+    const COMBINING: &[&str] = &["e\u{301}", "a\u{308}", "o\u{302}\u{323}", "n\u{303}"];
+    match rng.below(10) {
+        0..=5 => (NARROW[rng.below(NARROW.len() as u64) as usize], 1),
+        6..=7 => (WIDE[rng.below(WIDE.len() as u64) as usize], 2),
+        _ => (COMBINING[rng.below(COMBINING.len() as u64) as usize], 1),
+    }
+}
+
+fn random_screen(rng: &mut XorShift, rows: u16, cols: u16) -> String {
+    let mut out = String::new();
+    for row in 0..rows {
+        if rng.chance(15) {
+            continue;
+        }
+        let start = rng.below(4) as u16;
+        out.push_str(&format!("\x1b[{};{}H", row + 1, start + 1));
+        let mut col = start;
+        let limit = cols - rng.below(6) as u16;
+        loop {
+            if rng.chance(25) {
+                out.push_str(&random_sgr(rng));
+            }
+            let (g, w) = random_grapheme(rng);
+            if col + w > limit {
+                break;
+            }
+            out.push_str(g);
+            col += w;
+        }
+        out.push_str("\x1b[0m");
+    }
+    if rng.chance(50) {
+        out.push_str("\x1b[?25l");
+    }
+    out
+}
+
+#[test]
+fn ansi_round_trip_randomized() {
+    const ROWS: u16 = 8;
+    const COLS: u16 = 40;
+    let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+
+    for screen in 0..500 {
+        let input = random_screen(&mut rng, ROWS, COLS);
+        let original = Vt::feed(input.as_bytes(), ROWS, COLS);
+        let rendered = ansi_of(&original);
+        let replay = Vt::feed(
+            rendered
+                .trim_end_matches('\n')
+                .replace('\n', "\r\n")
+                .as_bytes(),
+            ROWS,
+            COLS,
+        );
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                assert_eq!(
+                    original.cell(row, col),
+                    replay.cell(row, col),
+                    "screen {screen}: cell ({row},{col}) differs\ninput: {input:?}\nrendered: {rendered:?}"
+                );
+            }
+        }
+    }
+}
