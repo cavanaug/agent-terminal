@@ -224,17 +224,6 @@ impl Fnv1a {
     }
 }
 
-/// Compute a content hash from screen text.
-///
-/// Legacy text-only hash; superseded by [`screen_hash`], which also covers
-/// styles and the cursor.
-#[must_use]
-pub fn compute_content_hash(text: &str) -> u64 {
-    let mut hasher = Fnv1a::new();
-    hasher.write(text.as_bytes());
-    hasher.0
-}
-
 /// Canonical screen hash as a `u64` (see [`screen_hash`]).
 #[must_use]
 pub fn screen_hash_u64<G: ScreenGrid + ?Sized>(grid: &G, cursor: CursorState) -> u64 {
@@ -282,47 +271,6 @@ pub fn screen_hash<G: ScreenGrid + ?Sized>(grid: &G, cursor: CursorState) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn content_hash_deterministic() {
-        let text = "Hello, World!";
-        let hash1 = compute_content_hash(text);
-        let hash2 = compute_content_hash(text);
-        assert_eq!(hash1, hash2);
-    }
-
-    #[test]
-    fn content_hash_differs_for_different_text() {
-        let hash1 = compute_content_hash("Hello");
-        let hash2 = compute_content_hash("World");
-        assert_ne!(hash1, hash2);
-    }
-
-    #[test]
-    fn content_hash_empty_string() {
-        // Empty string should return the FNV-1a offset basis
-        let hash = compute_content_hash("");
-        assert_eq!(hash, 0xcbf29ce484222325);
-    }
-
-    #[test]
-    fn content_hash_single_char_difference() {
-        // Even a single character difference should produce different hashes
-        let hash1 = compute_content_hash("test");
-        let hash2 = compute_content_hash("tess");
-        assert_ne!(hash1, hash2);
-    }
-
-    #[test]
-    fn content_hash_unicode() {
-        // Unicode text should hash consistently
-        let text = "日本語テスト 🚀";
-        let hash1 = compute_content_hash(text);
-        let hash2 = compute_content_hash(text);
-        assert_eq!(hash1, hash2);
-        // Should differ from ASCII
-        assert_ne!(hash1, compute_content_hash("ascii"));
-    }
 
     // ========================================================================
     // screen_hash tests

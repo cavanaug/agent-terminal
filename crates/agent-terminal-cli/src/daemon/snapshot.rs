@@ -112,6 +112,8 @@ where
         let render_features = request.render_features;
         let format = request.format;
         let final_options = final_snapshot_options(format);
+        // Status before the frame: an `exited` status guarantees the frame is final.
+        let status = self.sessions.status(&session_id)?;
         let render_data = self
             .sessions
             .get_snapshot_data_with_options(&session_id, final_options, render_features)
@@ -126,6 +128,8 @@ where
             render_data,
             saved,
             workspace,
+            metadata,
+            status,
         })
     }
 
@@ -380,6 +384,8 @@ pub struct CapturedSnapshot {
     pub render_data: SnapshotData,
     pub saved: SavedSnapshotRef,
     pub workspace: ResolvedWorkspace,
+    pub metadata: SessionMetadata,
+    pub status: SessionStatus,
 }
 
 pub struct LiveSnapshotDiffRequest {

@@ -46,9 +46,13 @@ pub fn validate_instance_name(name: &str) -> Result<(), ApiError> {
 /// Pick the instance: explicit flag, else `AGENT_TERMINAL_INSTANCE`, else
 /// `default`. The result is validated.
 pub fn resolve_instance(flag: Option<&str>) -> Result<String, ApiError> {
+    resolve_instance_with(flag, env::var(INSTANCE_ENV_VAR).ok())
+}
+
+fn resolve_instance_with(flag: Option<&str>, from_env: Option<String>) -> Result<String, ApiError> {
     let name = match flag {
         Some(name) => name.to_string(),
-        None => env::var(INSTANCE_ENV_VAR).unwrap_or_else(|_| DEFAULT_INSTANCE.to_string()),
+        None => from_env.unwrap_or_else(|| DEFAULT_INSTANCE.to_string()),
     };
     validate_instance_name(&name)?;
     Ok(name)
@@ -68,12 +72,13 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 /// Resolve the runtime directory from the environment.
 pub fn resolve_runtime_dir() -> (PathBuf, DirOrigin) {
+    resolve_runtime_dir_with(|name| env::var(name).ok())
+}
+
+fn resolve_runtime_dir_with(get: impl Fn(&str) -> Option<String>) -> (PathBuf, DirOrigin) {
+    let non_empty_env = |name: &str| get(name).filter(|v| !v.is_empty());
     if let Some(dir) = non_empty_env(SOCKET_DIR_ENV_VAR) {
         return (PathBuf::from(dir), DirOrigin::UserSupplied);
     }
@@ -181,57 +186,26 @@ pub fn history_root(workspace_root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use agent_terminal_core::error::ErrorCode;
-    use std::sync::Mutex;
 
-    // Serialises tests that manipulate environment variables.
-    static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
-    struct EnvGuard {
-        vars: Vec<(String, Option<String>)>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| map.get(name).cloned()
     }
-
-    impl EnvGuard {
-        fn new(var_names: &[&str]) -> Self {
-            let lock = ENV_MUTEX
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let vars = var_names
-                .iter()
-                .map(|name| (name.to_string(), env::var(name).ok()))
-                .collect();
-            Self { vars, _lock: lock }
-        }
-
-        fn set(&self, name: &str, value: Option<&str>) {
-            // SAFETY: ENV_MUTEX is held for the guard's lifetime.
-            unsafe {
-                match value {
-                    Some(v) => env::set_var(name, v),
-                    None => env::remove_var(name),
-                }
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (name, value) in &self.vars {
-                self.set(name, value.as_deref());
-            }
-        }
-    }
-
-    const DIR_VARS: [&str; 3] = [SOCKET_DIR_ENV_VAR, XDG_RUNTIME_DIR_ENV_VAR, TMPDIR_ENV_VAR];
 
     #[test]
     fn instance_defaults_and_env_and_flag() {
-        let g = EnvGuard::new(&[INSTANCE_ENV_VAR]);
-        g.set(INSTANCE_ENV_VAR, None);
-        assert_eq!(resolve_instance(None).unwrap(), "default");
-        g.set(INSTANCE_ENV_VAR, Some("from-env"));
-        assert_eq!(resolve_instance(None).unwrap(), "from-env");
-        assert_eq!(resolve_instance(Some("flag_1")).unwrap(), "flag_1");
+        assert_eq!(resolve_instance_with(None, None).unwrap(), "default");
+        assert_eq!(
+            resolve_instance_with(None, Some("from-env".into())).unwrap(),
+            "from-env"
+        );
+        assert_eq!(
+            resolve_instance_with(Some("flag_1"), Some("from-env".into())).unwrap(),
+            "flag_1"
+        );
     }
 
     #[test]
@@ -252,9 +226,7 @@ mod tests {
             let err = validate_instance_name(bad).expect_err(bad);
             assert_eq!(err.code, ErrorCode::InvalidInput, "{bad:?}");
         }
-        let g = EnvGuard::new(&[INSTANCE_ENV_VAR]);
-        g.set(INSTANCE_ENV_VAR, Some("../evil"));
-        assert!(resolve_instance(None).is_err());
+        assert!(resolve_instance_with(None, Some("../evil".into())).is_err());
     }
 
     #[test]
@@ -266,35 +238,38 @@ mod tests {
 
     #[test]
     fn runtime_dir_priority() {
-        let g = EnvGuard::new(&DIR_VARS);
-        g.set(SOCKET_DIR_ENV_VAR, Some("/custom"));
-        g.set(XDG_RUNTIME_DIR_ENV_VAR, Some("/run/user/1000"));
+        let uid = current_uid();
         assert_eq!(
-            resolve_runtime_dir(),
+            resolve_runtime_dir_with(env_of(&[
+                (SOCKET_DIR_ENV_VAR, "/custom"),
+                (XDG_RUNTIME_DIR_ENV_VAR, "/run/user/1000"),
+            ])),
             (PathBuf::from("/custom"), DirOrigin::UserSupplied)
         );
-
-        g.set(SOCKET_DIR_ENV_VAR, Some(""));
         assert_eq!(
-            resolve_runtime_dir(),
+            resolve_runtime_dir_with(env_of(&[
+                (SOCKET_DIR_ENV_VAR, ""),
+                (XDG_RUNTIME_DIR_ENV_VAR, "/run/user/1000"),
+            ])),
             (
                 PathBuf::from("/run/user/1000/agent-terminal"),
                 DirOrigin::Owned
             )
         );
-
-        g.set(XDG_RUNTIME_DIR_ENV_VAR, None);
-        g.set(TMPDIR_ENV_VAR, Some("/var/tmpx"));
-        let uid = current_uid();
         assert_eq!(
-            resolve_runtime_dir().0,
+            resolve_runtime_dir_with(env_of(&[
+                (XDG_RUNTIME_DIR_ENV_VAR, ""),
+                (TMPDIR_ENV_VAR, "/var/tmpx"),
+            ]))
+            .0,
             PathBuf::from(format!("/var/tmpx/agent-terminal-{uid}"))
         );
-
-        g.set(TMPDIR_ENV_VAR, None);
         assert_eq!(
-            resolve_runtime_dir().0,
-            PathBuf::from(format!("/tmp/agent-terminal-{uid}"))
+            resolve_runtime_dir_with(env_of(&[])),
+            (
+                PathBuf::from(format!("/tmp/agent-terminal-{uid}")),
+                DirOrigin::Owned
+            )
         );
     }
 

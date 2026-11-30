@@ -735,7 +735,6 @@ async fn handle_snapshot(
     } = request;
 
     let format = format.unwrap_or(SnapshotFormat::Ansi);
-    let header_session = session.clone().unwrap_or_else(|| "default".to_string());
     let service = SnapshotService::new(sessions);
     let captured = match service
         .capture(CaptureSnapshotRequest {
@@ -756,13 +755,17 @@ async fn handle_snapshot(
     match format {
         SnapshotFormat::Ansi => {
             let state = &captured.screen_state;
-            // TODO(v1-integration): use screen_hash + real status
+            // content_hash is the session's screen_hash (see session::screen_hash).
             let header = SnapshotHeader {
-                session: header_session,
+                session: captured
+                    .metadata
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| captured.metadata.id.to_string()),
                 size: state.size,
                 cursor: state.cursor,
                 hash: format!("{:016x}", state.content_hash.unwrap_or_default()),
-                status: "running".to_string(),
+                status: captured.status.label(),
             };
             let output = render_ansi(
                 captured.render_data.clusters.as_deref().unwrap_or_default(),

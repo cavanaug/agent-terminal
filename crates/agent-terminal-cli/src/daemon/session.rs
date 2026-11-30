@@ -31,7 +31,7 @@ use agent_terminal_core::elements::Element;
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::{build_rows, segment_grid, RenderFeatures};
 use agent_terminal_core::protocol::{SessionInfo, SessionStatusKind};
-use agent_terminal_core::snapshot::{compute_content_hash, RowEntry};
+use agent_terminal_core::snapshot::{screen_hash_u64, CursorState, RowEntry};
 
 use crate::daemon::modes::TerminalModes;
 use crate::daemon::pty::{self, ExitInfo, SpawnedPty, TermSize};
@@ -122,6 +122,19 @@ impl SessionStatus {
         matches!(self, SessionStatus::Running)
     }
 
+    /// Compact label for snapshot headers: `running`, `exited(0)`,
+    /// `exited(SIGTERM)`, or `exited` when the status is unknown.
+    pub fn label(&self) -> String {
+        match self {
+            SessionStatus::Running => "running".to_string(),
+            SessionStatus::Exited {
+                signal: Some(sig), ..
+            } => format!("exited({sig})"),
+            SessionStatus::Exited { code: Some(c), .. } => format!("exited({c})"),
+            SessionStatus::Exited { .. } => "exited".to_string(),
+        }
+    }
+
     /// Human-readable exit description, e.g. `exit code 0` or `killed by SIGTERM`.
     pub fn describe(&self) -> String {
         match self {
@@ -177,11 +190,22 @@ pub struct SessionMetadata {
     pub workspace: ResolvedWorkspace,
 }
 
-/// The single place the session screen hash is computed (used for
-/// `last_input_hash` and change waits). Swap for the core style-aware
-/// `screen_hash` when it lands.
+/// The single place the session screen hash is computed: core
+/// `screen_hash_u64` (style- and cursor-aware) over the live emulator. Its
+/// 16-hex-digit form is identical to core `screen_hash`.
+pub(crate) fn screen_hash_u64_of(emulator: &TerminalEmulator) -> u64 {
+    let (row, col) = emulator.cursor_position();
+    let cursor = CursorState {
+        row,
+        col,
+        visible: emulator.cursor_visible(),
+    };
+    screen_hash_u64(emulator, cursor)
+}
+
+/// Hex screen hash (`agent_terminal_core::snapshot::screen_hash` format).
 pub(crate) fn screen_hash(emulator: &TerminalEmulator) -> String {
-    format!("{:016x}", compute_content_hash(&emulator.get_text()))
+    format!("{:016x}", screen_hash_u64_of(emulator))
 }
 
 /// Build the child's environment from the client-supplied `env`.
@@ -576,7 +600,7 @@ impl Session {
         });
         let content_hash = options
             .with_content_hash
-            .then(|| compute_content_hash(&text));
+            .then(|| screen_hash_u64_of(terminal));
         let rows = options.with_rows.then(|| build_rows(terminal, features));
         let clusters = options.with_clusters.then(|| segment_grid(terminal));
 
@@ -1045,6 +1069,20 @@ mod tests {
                 ("COLORTERM".to_string(), "truecolor".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn status_labels() {
+        let at = Utc::now();
+        assert_eq!(SessionStatus::Running.label(), "running");
+        let exited = |code, signal: Option<&str>| SessionStatus::Exited {
+            code,
+            signal: signal.map(str::to_string),
+            at,
+        };
+        assert_eq!(exited(Some(0), None).label(), "exited(0)");
+        assert_eq!(exited(None, Some("SIGTERM")).label(), "exited(SIGTERM)");
+        assert_eq!(exited(None, None).label(), "exited");
     }
 
     #[test]

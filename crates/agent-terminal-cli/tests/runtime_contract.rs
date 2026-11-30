@@ -207,6 +207,12 @@ fn final_screen_and_exit_status_survive_exit() {
     let text = snap["rows"].to_string();
     assert!(text.contains("final-words-here"), "{snap}");
 
+    let ansi = sb.ok(&["snapshot", "-s", "short"]);
+    let header = ansi.lines().next().unwrap_or_default();
+    assert!(header.contains("session=short"), "{header}");
+    assert!(header.contains("status=exited(3)"), "{header}");
+    assert!(ansi.contains("final-words-here"), "{ansi}");
+
     // A wait that can no longer be satisfied fails fast with SESSION_EXITED.
     let start = Instant::now();
     let out = sb.run(&["wait", "-s", "short", "-t", "10000", "never-appears"]);
