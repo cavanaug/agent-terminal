@@ -9,3 +9,6 @@ description = "Core types and logic for agent-terminal"
 serde = { workspace = true }
 serde_json = { workspace = true }
 unicode-width = { workspace = true }
+
+[dev-dependencies]
+vt100 = { workspace = true }

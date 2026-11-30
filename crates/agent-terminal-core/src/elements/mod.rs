@@ -7,20 +7,16 @@
 //! # Element Kinds
 //!
 //! We use a simplified 3-kind model instead of many roles:
-//! - **Button**: Clickable elements (bracketed text, inverse video)
-//! - **Input**: Text entry fields (cursor position, underscore runs)
+//! - **Button**: Clickable elements (bracketed text, short highlights)
+//! - **Input**: Text entry fields (underscore runs, empty bracket fields)
 //! - **Toggle**: Checkbox/radio elements with on/off state
 //!
-//! # Detection Rules (priority order)
+//! # Detection rules
 //!
-//! 1. Cursor position → Input (confidence: 1.0, focused: true)
-//! 2. Checkbox pattern `[x]`/`[ ]`/`☑`/`☐` → Toggle (confidence: 1.0)
-//! 3. Inverse video → Button (confidence: 1.0, focused: true)
-//! 4. Bracket pattern `[OK]`/`<Cancel>` → Button (confidence: 0.8)
-//! 5. Underscore field `____` → Input (confidence: 0.6)
-//!
-//! Non-interactive elements (links, progress bars, status text) are filtered out.
-//! They remain in `snapshot.text` for agents to read, not as elements.
+//! See [`classify`] for the exact priority order, filters and confidence
+//! values. Non-interactive content (status tags, numbers, URLs, progress
+//! bars, box drawing, plain text) is not returned as elements; it remains in
+//! the snapshot rows.
 
 pub mod classify;
 pub mod grid;
@@ -39,10 +35,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ElementKind {
     /// Clickable element (buttons, menu items, tabs).
-    /// Detected via: inverse video, bracket patterns `[OK]`, `<Cancel>`.
+    /// Detected via: bracket patterns `[OK]`, `<Cancel>`, short inverse or
+    /// background-colour highlights.
     Button,
     /// Text entry field.
-    /// Detected via: cursor position, underscore runs `____`.
+    /// Detected via: underscore runs `____`, empty bracket fields `[    ]`.
     Input,
     /// Checkbox or radio button with on/off state.
     /// Detected via: `[x]`, `[ ]`, `☑`, `☐` patterns.
@@ -57,6 +54,11 @@ pub enum ElementKind {
 /// Height is always 1 in v1 (single-row elements only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Element {
+    /// Per-snapshot reference (`e1`, `e2`, … in reading order), assigned by
+    /// [`classify::classify`]. Usable as a click target (`click @e3`).
+    #[serde(rename = "ref", default)]
+    pub ref_id: String,
+
     /// Kind of interactive element.
     pub kind: ElementKind,
 
@@ -73,9 +75,10 @@ pub struct Element {
     pub text: String,
 
     /// Detection confidence (0.0-1.0).
-    /// - 1.0: High confidence (cursor, inverse video, checkbox pattern)
-    /// - 0.8: Medium confidence (bracket pattern)
-    /// - 0.6: Low confidence (underscore run)
+    /// - 1.0: checkbox pattern, inverse highlight, element under the cursor
+    /// - 0.8: bracket button
+    /// - 0.7: background-colour highlight
+    /// - 0.6: underscore run / empty bracket field
     pub confidence: f32,
 
     /// Whether this element currently has focus.
@@ -105,6 +108,7 @@ impl Element {
         confidence: f32,
     ) -> Self {
         Self {
+            ref_id: String::new(),
             kind,
             row,
             col,
