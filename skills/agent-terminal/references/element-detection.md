@@ -7,40 +7,67 @@ Prefer `--format json` and inspect `rows[]` alongside `elements[]`. Elements are
 ## Overview
 
 agent-terminal analyzes terminal screen content and detects:
-- **Toggles**: Checkboxes like `[x]`, `[ ]`, `[*]`, `☑`, `☐`
-- **Buttons**: Action elements like `[OK]`, `<Cancel>`, `(Submit)`
-- **Inputs**: Text fields marked by underscores `____` or cursor position
+- **Toggles**: Checkboxes like `[x]`, `[ ]`, `[*]`, `[✓]`, `☑`, `☐`
+- **Buttons**: Action elements like `[OK]`, `<Cancel>`, `(Submit)`, and short
+  inverse-video or background-colour highlights (selected menu items, tabs)
+- **Inputs**: Text fields marked by underscores `____` or empty brackets `[      ]`
 
 Each detected element includes:
+- A per-snapshot `ref` (`e1`, `e2`, … in reading order)
 - Kind, position (row, col), width, text content
 - Confidence score (0.0-1.0)
-- State information (checked for toggles, focused for inputs/buttons)
+- State information (`checked` for toggles, `focused` when highlighted or under the cursor)
 
 ## Detection Rules
 
-### Priority Order (Highest to Lowest)
+### Segments
 
-1. **Cursor Position** - Input (confidence: 1.0, focused: true)
-2. **Checkbox Patterns** - Toggle (confidence: 1.0)
-3. **Inverse Video** - Button (confidence: 1.0, focused: true)
-4. **Bracket Patterns** - Button (confidence: 0.8)
-5. **Underscore Fields** - Input (confidence: 0.6)
+The screen is split into runs of identical style. Adjacent runs on a row are
+merged when they are all inverse video, or all share the same non-default
+background colour. Each merged run (a *segment*) is trimmed: `col`, `width`
+and `text` always describe the trimmed text, never surrounding padding.
+
+A segment is a **highlight** when its trimmed text:
+- is non-empty and not made only of box-drawing/block characters,
+- is at most **40 columns** wide, and
+- the run is narrower than the full screen width (full-width bars such as
+  status lines are never highlights).
+
+A background-colour segment is additionally **not** a highlight when the rows
+directly above or below have the same background at both of its edges (a
+panel or dialog body, not a selection).
+
+### Priority Order (per segment, highest to lowest)
+
+1. **Checkbox** - whole segment is a checkbox pattern → Toggle (confidence 1.0)
+2. **Bracket button** - whole segment is one bracket pattern → Button (confidence 0.8)
+3. **Underscore field** - whole segment is 3+ underscores → Input (confidence 0.6)
+4. **Tokens** - bracketed tokens inside the segment (or, if there are none,
+   underscore runs) become one element each, using rules 1–3 plus empty
+   bracket fields `[      ]` → Input (confidence 0.6)
+5. **Highlight** - a highlight segment with no tokens → Button, focused
+   (inverse video: confidence 1.0; background colour: confidence 0.7)
+
+Focus and confidence adjustments:
+- A token inside a highlight is `focused` and its confidence is raised to the
+  highlight's confidence (1.0 inverse, 0.7 background) if that is higher.
+- An element under the cursor is `focused` with confidence 1.0.
+- The cursor alone never creates an element (plain text under the cursor,
+  such as a shell prompt, is not an input).
 
 ### Toggle Detection
 
-Toggles are detected from checkbox patterns:
-
 | Pattern | State | Notes |
 |---------|-------|-------|
-| `[x]`, `[X]` | checked: true | Standard checked |
-| `[ ]` | checked: false | Standard unchecked |
-| `[*]` | checked: true | Dialog/ncurses style |
-| `☑`, `✓`, `✔`, `☒` | checked: true | Unicode checkmarks |
-| `☐`, `□` | checked: false | Unicode unchecked |
+| `[x]`, `[X]`, `[*]`, `[✓]`, `[✔]` | checked: true | Also `(x)`, `(*)`, … |
+| `[ ]`, `[.]`, `[-]` | checked: false | Also `( )`; `[-]` (indeterminate) is unchecked |
+| `☑`, `☒`, `✓`, `✔` | checked: true | Only when the whole segment is the symbol |
+| `☐`, `□` | checked: false | Only when the whole segment is the symbol |
 
 Example detection:
 ```json
 {
+  "ref": "e1",
   "kind": "toggle",
   "row": 5,
   "col": 2,
@@ -53,22 +80,19 @@ Example detection:
 
 ### Button Detection
 
-Buttons are detected from:
-
-1. **Inverse video** (highest confidence)
-   - Text with reversed foreground/background colors
-   - Common in dialog, whiptail, and ncurses apps
-   - Confidence: 1.0, focused: true
-
-2. **Bracket patterns** (medium confidence)
-   - Square brackets: `[OK]`, `[Cancel]`, `[Save]`
-   - Angle brackets: `<Yes>`, `<No>`
-   - Parentheses: `(Submit)`, `(Reset)`
-   - Confidence: 0.8
+1. **Bracket patterns** (confidence 0.8)
+   - Exactly one bracket pair with a non-blank label and no nested brackets
+   - Square `[Save]`, angle `<Yes>`, parentheses `(Submit)`, CJK `【确认】` `「OK」`
+2. **Inverse-video highlight** (confidence 1.0, focused)
+   - Short inverse runs (≤ 40 columns, not full width), e.g. a selected menu item
+3. **Background-colour highlight** (confidence 0.7, focused)
+   - Short runs with a non-default background that does not continue on the
+     rows above/below
 
 Example detection:
 ```json
 {
+  "ref": "e2",
   "kind": "button",
   "row": 10,
   "col": 5,
@@ -80,20 +104,14 @@ Example detection:
 
 ### Input Detection
 
-Inputs are detected from:
-
-1. **Cursor position** (highest confidence)
-   - The cell where the cursor is located
-   - Confidence: 1.0, focused: true
-
-2. **Underscore runs** (lower confidence)
-   - 3+ consecutive underscores: `___`, `__________`
-   - Common in form-style TUIs
-   - Confidence: 0.6
+- **Underscore runs**: 3+ consecutive underscores `___`, `__________` (confidence 0.6)
+- **Empty bracket fields**: `[` + 2 or more spaces + `]` (confidence 0.6)
+- Focused with confidence 1.0 when the cursor is inside the field
 
 Example detection:
 ```json
 {
+  "ref": "e3",
   "kind": "input",
   "row": 8,
   "col": 12,
@@ -105,27 +123,31 @@ Example detection:
 
 ## Non-Interactive Patterns (Filtered)
 
-The following patterns are recognized but NOT returned as interactive elements:
+Bracketed text matching any of these is never returned as an element:
 
-| Pattern | Why Filtered |
-|---------|--------------|
-| `http://`, `https://` | Links are not clickable in most TUIs |
-| `[====]`, `[####]` | Progress bars |
-| `[ERROR]`, `[WARNING]`, `[INFO]` | Status indicators |
-| `[1]`, `[2]`, `1)`, `a)` | Menu prefixes |
-| `├`, `┤`, `│`, `┌`, `┐` | Box-drawing characters |
+| Pattern | Example | Rule |
+|---------|---------|------|
+| Status tags | `[INFO]`, `[WARN]`, `[ERROR]`, `[DEBUG]`, `[FAIL]` | Exact uppercase label from: INFO, WARN, WARNING, ERROR, ERR, DEBUG, TRACE, FATAL, CRIT, CRITICAL, NOTICE, NOTE, PASS, PASSED, FAIL, FAILED, SKIP, SKIPPED, DONE, TODO |
+| Numeric tags | `[1]`, `[12]`, `[2/5]`, `[50%]`, `(3)` | Label has a digit and only digits, `/ , . : %` and spaces |
+| URLs | `<https://example.com>` | Label contains `://` or `www.` |
+| Progress bars | `[=====>    ]`, `[████░░░░]` | ≥ 80% of the label is `= > - # █ ░ ▓ ▒` or space |
+| Box drawing | `[──────]` | Label contains a box-drawing/block character (U+2500–U+259F) |
+
+Plain text (including bare URLs, `1)`/`a)` menu prefixes and full-width status
+bars) is never an element. All of it remains readable in the snapshot rows.
 
 ## Element Fields Reference
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
+| `ref` | string | Yes | Per-snapshot reference, `e1`, `e2`, … in reading order |
 | `kind` | string | Yes | `button`, `input`, or `toggle` |
 | `row` | number | Yes | Row position (0-based from top) |
-| `col` | number | Yes | Column position (0-based from left) |
-| `width` | number | Yes | Width in terminal cells |
-| `text` | string | Yes | Element text content |
+| `col` | number | Yes | Column of the first non-blank cell (0-based from left) |
+| `width` | number | Yes | Width in terminal cells (trimmed text) |
+| `text` | string | Yes | Element text content (trimmed) |
 | `confidence` | number | Yes | Detection confidence (0.0-1.0) |
-| `focused` | bool | No | Present and true if element has focus |
+| `focused` | bool | No | Present and true if highlighted or under the cursor |
 | `checked` | bool | No | Present for toggles only |
 
 ### Width Calculation
@@ -204,7 +226,7 @@ agent-terminal snapshot --format json | jq '[.elements[] | select(.kind == "togg
 
 1. **Menu items without markers** - Plain text menus need keyboard navigation
 2. **Custom widgets** - Non-standard UI patterns may not be recognized
-3. **Color-only highlighting** - Elements must have text patterns or inverse video
+3. **Wide or full-width highlights** - Highlights wider than 40 columns or spanning the whole row (status bars) are ignored
 4. **Disabled elements** - No distinction between enabled/disabled
 
 ### What Detection Cannot Do
@@ -221,9 +243,9 @@ agent-terminal snapshot --format json | jq '[.elements[] | select(.kind == "togg
    agent-terminal snapshot --format json --render text  # View raw screen text rows
    ```
 
-2. Look for inverse video (may show elements on button/input):
+2. Look for highlighted (focused) elements:
    ```bash
-   agent-terminal snapshot --format json | jq '.elements[] | select(.confidence == 1.0)'
+   agent-terminal snapshot --format json | jq '.elements[] | select(.focused)'
    ```
 
 ### Wrong Element Kind
