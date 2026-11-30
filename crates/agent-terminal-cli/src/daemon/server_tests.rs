@@ -250,6 +250,22 @@ async fn spawn_names_default_then_s1_and_reports_duplicates() {
 }
 
 #[tokio::test]
+async fn close_reports_the_session_name() {
+    let mut d = TestDaemon::start().await;
+    d.spawn(Some("web"), "sleep 30").await;
+    match d
+        .ok(Command::Close {
+            session: Some("web".into()),
+        })
+        .await
+    {
+        ResponseData::Ok { message } => assert_eq!(message, "Session web closed"),
+        other => panic!("{other:?}"),
+    }
+    d.shutdown().await;
+}
+
+#[tokio::test]
 async fn snapshot_formats_and_rows() {
     let mut d = TestDaemon::start().await;
     let name = d

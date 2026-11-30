@@ -794,13 +794,17 @@ async fn handle_close(
         Err(e) => return Response::error(request_id, e),
     };
 
+    let name = sessions
+        .get(&session_id)
+        .map(|s| s.display_name().to_string())
+        .unwrap_or_else(|_| session_id.to_string());
     match sessions.kill_session(&session_id).await {
         Ok(()) => {
-            info!("Closed session: {}", session_id);
+            info!("Closed session: {} ({})", session_id, name);
             Response::success(
                 request_id,
                 ResponseData::Ok {
-                    message: format!("Session {} closed", session_id),
+                    message: format!("Session {name} closed"),
                 },
             )
         }
