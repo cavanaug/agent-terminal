@@ -369,3 +369,46 @@ fn stop_without_daemon_does_not_start_one() {
     sb.ok(&["stop"]);
     assert!(sb.daemon_pid().is_none());
 }
+
+#[test]
+fn losing_daemon_leaves_the_winners_log_alone() {
+    let sb = Sandbox::new();
+    sb.ok(&["list-sessions"]); // winner running
+    let log = sb.run_dir().join(format!("{}.log", sb.instance));
+    let big = vec![b'x'; 2 * 1024 * 1024];
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &big))
+        .expect("grow log");
+    let before = fs::metadata(&log).unwrap().len();
+
+    let out = sb.run(&["daemon"]);
+    assert!(out.status.success(), "losing daemon exits 0");
+    assert!(
+        fs::metadata(&log).unwrap().len() >= before,
+        "losing daemon must not truncate the winner's log"
+    );
+    assert!(sb.daemon_pid().is_some_and(process_alive));
+}
+
+#[test]
+fn relative_socket_dir_is_resolved_against_caller_cwd() {
+    let sb = Sandbox::new();
+    let out = sb
+        .command()
+        .current_dir(&sb.root)
+        .env("AGENT_TERMINAL_SOCKET_DIR", "run")
+        .arg("list-sessions")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        sb.daemon_pid().is_some(),
+        "daemon found the same (absolute) dir"
+    );
+}

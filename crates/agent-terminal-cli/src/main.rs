@@ -19,7 +19,7 @@ use crate::args::{Cli, Commands, DiffCommands};
 use crate::daemon::caller;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::paths::{self, RuntimePaths};
-use crate::daemon::server::{AlreadyRunning, DaemonServer};
+use crate::daemon::server::{acquire_lock, AlreadyRunning, DaemonServer};
 
 /// Daemon log files larger than this are truncated at daemon start.
 const MAX_LOG_SIZE: u64 = 1024 * 1024;
@@ -83,7 +83,10 @@ fn open_daemon_log(paths: &RuntimePaths) -> io::Result<std::fs::File> {
         .map(|m| m.len() > MAX_LOG_SIZE)
         .unwrap_or(false);
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).mode(0o600);
+    options
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     if too_big {
         options.write(true).truncate(true);
     } else {
@@ -267,6 +270,17 @@ fn run_daemon(paths: &RuntimePaths, foreground: bool) -> i32 {
         eprintln!("Error: {}", e);
         return 1;
     }
+    // Take the instance lock before touching anything else (notably the log,
+    // which may be truncated): a daemon that lost the start-up race must
+    // leave the winner's files alone.
+    let lock = match acquire_lock(&paths.lock) {
+        Ok(lock) => lock,
+        Err(e) if e.downcast_ref::<AlreadyRunning>().is_some() => return 0,
+        Err(e) => {
+            eprintln!("Error: {:#}", e);
+            return 1;
+        }
+    };
     if foreground {
         init_logging(LogTarget::Stderr, "info");
     } else {
@@ -285,12 +299,8 @@ fn run_daemon(paths: &RuntimePaths, foreground: bool) -> i32 {
     };
 
     runtime.block_on(async {
-        let server = match DaemonServer::bind(paths).await {
+        let server = match DaemonServer::bind(paths, lock).await {
             Ok(s) => s,
-            Err(e) if e.downcast_ref::<AlreadyRunning>().is_some() => {
-                info!("Another daemon holds {:?}; exiting", paths.lock);
-                return 0;
-            }
             Err(e) => {
                 error!("Failed to start daemon: {:#}", e);
                 return 1;

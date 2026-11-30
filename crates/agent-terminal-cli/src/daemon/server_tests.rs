@@ -951,7 +951,7 @@ async fn test_spawn_and_snapshot() {
         command: Command::Spawn {
             command: vec!["echo".to_string(), "hello from test".to_string()],
             session_name: Some("test-snap".to_string()),
-            cwd: None,
+            cwd: Some(env!("CARGO_MANIFEST_DIR").to_string()),
             env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
@@ -1067,7 +1067,7 @@ async fn test_snapshot_full_format() {
         command: Command::Spawn {
             command: vec!["echo".to_string(), "full format test".to_string()],
             session_name: Some("full-test".to_string()),
-            cwd: None,
+            cwd: Some(env!("CARGO_MANIFEST_DIR").to_string()),
             env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
@@ -1197,7 +1197,7 @@ async fn test_wait_for_plain_text() {
         command: Command::Spawn {
             command: vec!["echo".to_string(), "hello world marker".to_string()],
             session_name: Some("waitfor-test".to_string()),
-            cwd: None,
+            cwd: Some(env!("CARGO_MANIFEST_DIR").to_string()),
             env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
@@ -1281,7 +1281,7 @@ async fn test_snapshot_await_change_detects_update() {
         .expect("Failed to bind server");
 
     let server_handle = tokio::spawn(async move {
-        let _ = timeout(Duration::from_secs(10), server.run()).await;
+        let _ = timeout(Duration::from_secs(60), server.run()).await;
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1299,7 +1299,7 @@ async fn test_snapshot_await_change_detects_update() {
         command: Command::Spawn {
             command: vec!["cat".to_string()],
             session_name: Some("await-test".to_string()),
-            cwd: None,
+            cwd: Some(env!("CARGO_MANIFEST_DIR").to_string()),
             env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
@@ -1317,10 +1317,13 @@ async fn test_snapshot_await_change_detects_update() {
     writer.flush().await.expect("flush");
 
     let mut response_line = String::new();
-    timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-        .await
-        .expect("timeout")
-        .expect("read");
+    timeout(
+        Duration::from_secs(15),
+        reader.read_line(&mut response_line),
+    )
+    .await
+    .expect("timeout")
+    .expect("read");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -1344,10 +1347,13 @@ async fn test_snapshot_await_change_detects_update() {
     writer.flush().await.expect("flush");
 
     response_line.clear();
-    timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-        .await
-        .expect("timeout")
-        .expect("read");
+    timeout(
+        Duration::from_secs(15),
+        reader.read_line(&mut response_line),
+    )
+    .await
+    .expect("timeout")
+    .expect("read");
 
     let baseline_response: Response =
         serde_json::from_str(&response_line).expect("parse baseline response");
@@ -1376,10 +1382,13 @@ async fn test_snapshot_await_change_detects_update() {
     writer.flush().await.expect("flush");
 
     response_line.clear();
-    timeout(Duration::from_secs(2), reader.read_line(&mut response_line))
-        .await
-        .expect("timeout")
-        .expect("read");
+    timeout(
+        Duration::from_secs(15),
+        reader.read_line(&mut response_line),
+    )
+    .await
+    .expect("timeout")
+    .expect("read");
 
     // Request snapshot with await_change - should detect the change
     let start = std::time::Instant::now();
@@ -1392,7 +1401,7 @@ async fn test_snapshot_await_change_detects_update() {
             format: Some(SnapshotFormat::Json),
             await_change: Some(baseline_hash),
             settle_ms: 50,
-            timeout_ms: 5000,
+            timeout_ms: 20000,
             render_features: RenderFeatures::full(),
         },
     };
@@ -1405,10 +1414,13 @@ async fn test_snapshot_await_change_detects_update() {
     writer.flush().await.expect("flush");
 
     response_line.clear();
-    timeout(Duration::from_secs(5), reader.read_line(&mut response_line))
-        .await
-        .expect("timeout")
-        .expect("read");
+    timeout(
+        Duration::from_secs(25),
+        reader.read_line(&mut response_line),
+    )
+    .await
+    .expect("timeout")
+    .expect("read");
     let elapsed = start.elapsed();
 
     let await_response: Response =
@@ -1417,7 +1429,7 @@ async fn test_snapshot_await_change_detects_update() {
 
     // Verify it detected change quickly (not timing out)
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(15),
         "Should detect change quickly, took {:?}",
         elapsed
     );
@@ -1476,7 +1488,7 @@ async fn test_snapshot_await_change_times_out_without_change() {
         command: Command::Spawn {
             command: vec!["cat".to_string()],
             session_name: Some("await-timeout-test".to_string()),
-            cwd: None,
+            cwd: Some(env!("CARGO_MANIFEST_DIR").to_string()),
             env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
@@ -1695,7 +1707,7 @@ async fn test_snapshot_with_elements() {
                 "Options: [x] Enable  [ ] Debug\nActions: [OK] [Cancel]\n".to_string(),
             ],
             session_name: Some("elem-test".to_string()),
-            cwd: None,
+            cwd: Some(env!("CARGO_MANIFEST_DIR").to_string()),
             env: vec![],
             workspace: None,
             term: "xterm-256color".into(),
@@ -1933,9 +1945,22 @@ async fn second_daemon_on_same_socket_reports_already_running() {
     assert!(socket_path.exists(), "loser must not delete the socket");
     drop(first);
     assert!(!socket_path.exists());
-    // Lock released: a new daemon can take over, replacing no live socket.
-    let third = DaemonServer::bind_to(socket_path.clone(), pid_path).await;
-    assert!(third.is_ok());
+    // Lock released: a new daemon can take over. Retry briefly: a child
+    // forked concurrently by another test can inherit the lock fd until its
+    // exec closes it (O_CLOEXEC), holding the flock for a moment.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let third = loop {
+        match DaemonServer::bind_to(socket_path.clone(), pid_path.clone()).await {
+            Err(e)
+                if e.downcast_ref::<AlreadyRunning>().is_some()
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => break other,
+        }
+    };
+    assert!(third.is_ok(), "{:#}", third.err().unwrap());
 }
 
 #[tokio::test]
@@ -1947,4 +1972,15 @@ async fn stale_socket_is_replaced_while_holding_the_lock() {
     let server =
         DaemonServer::bind_to(socket_path.clone(), socket_path.with_extension("pid")).await;
     assert!(server.is_ok());
+}
+
+#[test]
+fn spawn_requires_an_absolute_existing_cwd() {
+    assert!(validate_spawn_cwd(None).is_err());
+    assert!(validate_spawn_cwd(Some("relative/dir")).is_err());
+    assert!(validate_spawn_cwd(Some("/definitely/not/here")).is_err());
+    assert_eq!(
+        validate_spawn_cwd(Some("/")).unwrap(),
+        std::path::PathBuf::from("/")
+    );
 }

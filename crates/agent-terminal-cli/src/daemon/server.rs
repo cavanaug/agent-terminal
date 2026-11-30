@@ -91,38 +91,28 @@ pub struct DaemonServer {
 }
 
 impl DaemonServer {
-    /// Bind the daemon for `paths` (creating and validating the runtime dir).
-    pub async fn bind(paths: &RuntimePaths) -> Result<Self> {
-        paths.ensure_dir().map_err(anyhow::Error::new)?;
-        Self::bind_with_lock(paths.socket.clone(), paths.pid.clone(), paths.lock.clone()).await
+    /// Bind the daemon for `paths`. `lock` must be the instance lock from
+    /// [`acquire_lock`] (taken first, so a losing daemon touches nothing).
+    pub async fn bind(paths: &RuntimePaths, lock: File) -> Result<Self> {
+        Self::bind_locked(paths.socket.clone(), paths.pid.clone(), lock).await
     }
 
     /// Bind to an explicit socket path; the lock file sits next to it.
     #[cfg(test)]
     pub async fn bind_to(socket_path: PathBuf, pid_path: PathBuf) -> Result<Self> {
-        let lock_path = socket_path.with_extension("lock");
-        Self::bind_with_lock(socket_path, pid_path, lock_path).await
-    }
-
-    /// Take the instance lock, clear a stale socket (only while holding the
-    /// lock), bind, and write the PID file.
-    ///
-    /// Fails with [`AlreadyRunning`] if another daemon holds the lock.
-    async fn bind_with_lock(
-        socket_path: PathBuf,
-        pid_path: PathBuf,
-        lock_path: PathBuf,
-    ) -> Result<Self> {
         if let Some(parent) = socket_path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(parent)
-                .with_context(|| format!("Failed to create socket directory {:?}", parent))?;
+                .create(parent)?;
         }
+        let lock = acquire_lock(&socket_path.with_extension("lock"))?;
+        Self::bind_locked(socket_path, pid_path, lock).await
+    }
 
-        let lock = acquire_lock(&lock_path)?;
-
+    /// While holding the instance lock: clear a stale socket, bind, and write
+    /// the PID file.
+    async fn bind_locked(socket_path: PathBuf, pid_path: PathBuf, lock: File) -> Result<Self> {
         match std::fs::symlink_metadata(&socket_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
@@ -276,15 +266,17 @@ impl Drop for DaemonServer {
     }
 }
 
-/// Open the lock file and take a non-blocking exclusive flock.
-fn acquire_lock(lock_path: &Path) -> Result<File> {
+/// Open the instance lock file and take a non-blocking exclusive flock.
+///
+/// Fails with [`AlreadyRunning`] if another process holds it.
+pub fn acquire_lock(lock_path: &Path) -> Result<File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(lock_path)
         .with_context(|| format!("Failed to open lock file {:?}", lock_path))?;
     loop {
@@ -299,6 +291,15 @@ fn acquire_lock(lock_path: &Path) -> Result<File> {
             std::io::ErrorKind::WouldBlock => return Err(AlreadyRunning.into()),
             _ => return Err(err).with_context(|| format!("Failed to lock {:?}", lock_path)),
         }
+    }
+}
+
+/// True if nobody holds the instance lock right now (probes by taking and
+/// immediately releasing it). Unexpected errors count as "free".
+pub fn lock_is_free(lock_path: &Path) -> bool {
+    match acquire_lock(lock_path) {
+        Ok(_released_on_drop) => true,
+        Err(e) => e.downcast_ref::<AlreadyRunning>().is_none(),
     }
 }
 
@@ -623,16 +624,12 @@ async fn handle_spawn(
         );
     }
 
-    if let Err(error) = validate_spawn_cwd(cwd.as_deref()) {
-        return Response::error(request_id, error);
-    }
+    let anchor = match validate_spawn_cwd(cwd.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => return Response::error(request_id, error),
+    };
 
     let size = build_spawn_term_size(cols, rows).unwrap_or_default();
-    let anchor = cwd
-        .clone()
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("/"));
     let resolved_workspace =
         match resolve_workspace(workspace.map(PathBuf::from), anchor, detect_git_root) {
             Ok(workspace) => workspace,
@@ -666,9 +663,14 @@ async fn handle_spawn(
     }
 }
 
-fn validate_spawn_cwd(cwd: Option<&str>) -> Result<(), ApiError> {
+/// The client always sends an absolute, caller-relative cwd; the daemon's
+/// own directory (`/`) is never a meaningful default.
+fn validate_spawn_cwd(cwd: Option<&str>) -> Result<PathBuf, ApiError> {
     let Some(dir) = cwd else {
-        return Ok(());
+        return Err(ApiError::invalid_input_with_suggestion(
+            "Spawn request has no working directory",
+            "The agent-terminal client always sends one; upgrade the client",
+        ));
     };
 
     let path = Path::new(dir);
@@ -691,7 +693,7 @@ fn validate_spawn_cwd(cwd: Option<&str>) -> Result<(), ApiError> {
         ));
     }
 
-    Ok(())
+    Ok(path.to_path_buf())
 }
 
 fn build_spawn_term_size(cols: Option<u16>, rows: Option<u16>) -> Option<TermSize> {

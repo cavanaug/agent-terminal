@@ -13,6 +13,7 @@ use tokio::net::UnixStream;
 use tracing::{debug, info};
 
 use crate::daemon::paths::{RuntimePaths, INSTANCE_ENV_VAR, SOCKET_DIR_ENV_VAR};
+use crate::daemon::server::lock_is_free;
 
 /// Maximum time to wait for an auto-started daemon to accept connections.
 const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,7 +68,8 @@ pub fn spawn_daemon_process(paths: &RuntimePaths) -> std::io::Result<std::proces
     use std::os::unix::process::CommandExt;
 
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .arg("daemon")
         .arg("--instance")
         .arg(&paths.instance)
@@ -76,10 +78,18 @@ pub fn spawn_daemon_process(paths: &RuntimePaths) -> std::io::Result<std::proces
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // New process group: the daemon must not get the terminal's SIGINT/SIGHUP.
-        .process_group(0)
-        .spawn()
+        .stderr(Stdio::null());
+    // SAFETY: setsid() is async-signal-safe; it detaches the daemon from the
+    // caller's session and controlling terminal (no SIGHUP/SIGINT from it).
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
 }
 
 /// What the daemon said to `Hello`.
@@ -222,7 +232,13 @@ impl DaemonClient {
         }
     }
 
-    /// Ask an idle, outdated daemon to shut down and wait for its socket to go.
+    /// Ask an idle, outdated daemon to shut down, then wait until its socket
+    /// is gone and the instance lock is free before a new daemon is started.
+    ///
+    /// Remaining window: between our probe releasing the lock and the new
+    /// daemon taking it, another client may start a daemon too; the flock
+    /// makes exactly one of them win, so this is benign. Pre-versioning
+    /// daemons never take the lock; for them only the socket check applies.
     async fn replace_idle_daemon(mut self, paths: &RuntimePaths) -> Result<(), ApiError> {
         let _ = self
             .request_with_timeout(
@@ -232,7 +248,7 @@ impl DaemonClient {
             .await;
         drop(self);
         let start = Instant::now();
-        while paths.socket.exists() {
+        while paths.socket.exists() || !lock_is_free(&paths.lock) {
             if start.elapsed() > OLD_DAEMON_EXIT_TIMEOUT {
                 return Err(ApiError::daemon_unavailable(format!(
                     "Outdated daemon did not shut down within {}s",

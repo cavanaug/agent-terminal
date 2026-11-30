@@ -73,8 +73,20 @@ fn current_uid() -> u32 {
 }
 
 /// Resolve the runtime directory from the environment.
+///
+/// Relative values are made absolute against the current directory, so the
+/// client and the daemon it starts (which runs in `/`) agree on the path.
 pub fn resolve_runtime_dir() -> (PathBuf, DirOrigin) {
-    resolve_runtime_dir_with(|name| env::var(name).ok())
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let (dir, origin) = resolve_runtime_dir_with(|name| env::var(name).ok());
+    (absolute(&dir, &cwd), origin)
+}
+
+fn absolute(dir: &Path, cwd: &Path) -> PathBuf {
+    PathBuf::from(crate::daemon::caller::absolutize_against(
+        &dir.to_string_lossy(),
+        cwd,
+    ))
 }
 
 fn resolve_runtime_dir_with(get: impl Fn(&str) -> Option<String>) -> (PathBuf, DirOrigin) {
@@ -109,6 +121,7 @@ pub fn ensure_runtime_dir(dir: &Path, origin: DirOrigin) -> Result<(), ApiError>
         ))
     };
 
+    let existed = std::fs::symlink_metadata(dir).is_ok();
     match std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -134,6 +147,14 @@ pub fn ensure_runtime_dir(dir: &Path, origin: DirOrigin) -> Result<(), ApiError>
         )));
     }
     if origin == DirOrigin::Owned && meta.mode() & 0o077 != 0 {
+        if existed {
+            // Not ours to fix silently: someone loosened it, or it predates us.
+            return Err(unsafe_dir(format!(
+                "its permissions are {:o}; expected 700 (run 'chmod 700 {}')",
+                meta.mode() & 0o777,
+                dir.display()
+            )));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| unsafe_dir(format!("cannot restrict its permissions ({e})")))?;
     }
@@ -283,16 +304,37 @@ mod tests {
     }
 
     #[test]
-    fn owned_dir_is_created_0700_and_tightened() {
+    fn owned_dir_is_created_0700() {
         let base = tempfile::tempdir().unwrap();
         let dir = base.path().join("a/b");
         ensure_runtime_dir(&dir, DirOrigin::Owned).unwrap();
-        let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ensure_runtime_dir(&dir, DirOrigin::Owned).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        ensure_runtime_dir(&dir, DirOrigin::Owned).unwrap();
+    }
+
+    #[test]
+    fn existing_owned_dir_with_loose_permissions_is_rejected_not_chmodded() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("loose");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ensure_runtime_dir(&dir, DirOrigin::Owned).unwrap_err();
+        assert!(err.message.contains("755"), "{err}");
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn relative_runtime_dirs_are_made_absolute() {
+        let cwd = Path::new("/home/me/proj");
+        let (dir, origin) = resolve_runtime_dir_with(env_of(&[(SOCKET_DIR_ENV_VAR, "run/at")]));
+        assert_eq!(origin, DirOrigin::UserSupplied);
+        assert_eq!(absolute(&dir, cwd), PathBuf::from("/home/me/proj/run/at"));
+        let (dir, _) = resolve_runtime_dir_with(env_of(&[(XDG_RUNTIME_DIR_ENV_VAR, "./xdg")]));
+        assert_eq!(
+            absolute(&dir, cwd),
+            PathBuf::from("/home/me/proj/xdg/agent-terminal")
+        );
+        assert!(resolve_runtime_dir().0.is_absolute());
     }
 
     #[test]
