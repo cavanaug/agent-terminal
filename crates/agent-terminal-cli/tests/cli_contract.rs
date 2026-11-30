@@ -30,7 +30,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("at-cli-{}", unique()));
+        let root = short_tmp().join(format!("at-cli-{}", unique()));
         fs::create_dir_all(root.join("run")).unwrap();
         fs::create_dir_all(root.join("state")).unwrap();
         Self {
@@ -672,4 +672,15 @@ fn removed_commands_and_flags_are_rejected() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
     assert!(!sb.pid_file().exists());
+}
+
+/// A short base directory: macOS `$TMPDIR` is long enough that socket paths
+/// under it exceed the 104-byte `sun_path` limit.
+fn short_tmp() -> PathBuf {
+    let tmp = PathBuf::from("/tmp");
+    if tmp.is_dir() {
+        tmp
+    } else {
+        std::env::temp_dir()
+    }
 }

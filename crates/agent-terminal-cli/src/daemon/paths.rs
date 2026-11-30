@@ -107,6 +107,26 @@ fn resolve_runtime_dir_with(get: impl Fn(&str) -> Option<String>) -> (PathBuf, D
     )
 }
 
+/// Longest Unix socket path the OS accepts (`sun_path` minus the NUL).
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const MAX_SOCKET_PATH: usize = 103;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+const MAX_SOCKET_PATH: usize = 107;
+
+/// Fail early, with a clear message, when the socket path would not fit in
+/// `sun_path` (a long `AGENT_TERMINAL_SOCKET_DIR`, or macOS `$TMPDIR`).
+fn check_socket_path_len(socket: &Path) -> Result<(), ApiError> {
+    let len = socket.as_os_str().len();
+    if len > MAX_SOCKET_PATH {
+        return Err(ApiError::daemon_unavailable(format!(
+            "Socket path {} is {len} bytes; the limit is {MAX_SOCKET_PATH}. \
+             Set AGENT_TERMINAL_SOCKET_DIR to a shorter directory or use a shorter --instance name.",
+            socket.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Create (mode 0700) and validate the runtime directory.
 ///
 /// Rejects symlinks, non-directories and directories owned by another user.
@@ -195,6 +215,7 @@ impl RuntimePaths {
 
     /// Create and validate the runtime directory.
     pub fn ensure_dir(&self) -> Result<(), ApiError> {
+        check_socket_path_len(&self.socket)?;
         ensure_runtime_dir(&self.dir, self.origin)
     }
 }
@@ -287,6 +308,18 @@ mod tests {
                 PathBuf::from(format!("/tmp/agent-terminal-{uid}")),
                 DirOrigin::Owned
             )
+        );
+    }
+
+    #[test]
+    fn overlong_socket_paths_are_rejected_with_a_clear_error() {
+        let dir = PathBuf::from("/tmp").join("x".repeat(MAX_SOCKET_PATH));
+        let paths = RuntimePaths::in_dir("default", dir, DirOrigin::UserSupplied);
+        let err = paths.ensure_dir().unwrap_err();
+        assert!(
+            err.message.contains("AGENT_TERMINAL_SOCKET_DIR"),
+            "{}",
+            err.message
         );
     }
 

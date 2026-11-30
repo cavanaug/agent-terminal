@@ -28,7 +28,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("at-rt-{}", unique()));
+        let root = short_tmp().join(format!("at-rt-{}", unique()));
         fs::create_dir_all(root.join("run")).unwrap();
         Self {
             root,
@@ -288,6 +288,8 @@ fn relative_cwd_resolves_against_caller_cwd() {
             "spawn",
             "--name",
             "where",
+            "--size",
+            "300x24",
             "--cwd",
             "sub",
             "--",
@@ -410,4 +412,15 @@ fn relative_socket_dir_is_resolved_against_caller_cwd() {
         sb.daemon_pid().is_some(),
         "daemon found the same (absolute) dir"
     );
+}
+
+/// A short base directory: macOS `$TMPDIR` is long enough that socket paths
+/// under it exceed the 104-byte `sun_path` limit.
+fn short_tmp() -> PathBuf {
+    let tmp = PathBuf::from("/tmp");
+    if tmp.is_dir() {
+        tmp
+    } else {
+        std::env::temp_dir()
+    }
 }

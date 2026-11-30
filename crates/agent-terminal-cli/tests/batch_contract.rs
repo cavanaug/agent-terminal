@@ -26,7 +26,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("at-batch-{}", unique()));
+        let root = short_tmp().join(format!("at-batch-{}", unique()));
         fs::create_dir_all(root.join("run")).unwrap();
         Self {
             root,
@@ -302,4 +302,15 @@ fn forbidden_steps_fail_without_a_daemon() {
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("spawn -- bash"));
     assert!(sb.daemon_pid().is_none(), "no daemon was started");
+}
+
+/// A short base directory: macOS `$TMPDIR` is long enough that socket paths
+/// under it exceed the 104-byte `sun_path` limit.
+fn short_tmp() -> PathBuf {
+    let tmp = PathBuf::from("/tmp");
+    if tmp.is_dir() {
+        tmp
+    } else {
+        std::env::temp_dir()
+    }
 }
