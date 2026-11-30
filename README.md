@@ -9,491 +9,379 @@
 </p>
 
 <p align="center">
-  <strong>Terminal automation CLI for AI agents</strong><br>
-  <em>Control vim, htop, lazygit, dialog, and other TUI applications programmatically</em>
-</p>
-
-<p align="center">
-  <a href="#installation">Installation</a> •
-  <a href="#quick-start">Quick Start</a> •
-  <a href="#commands">Commands</a> •
-  <a href="#runtime-and-daemon">Runtime</a> •
-  <a href="#usage-with-ai-agents">AI Agents</a>
+  <strong>Drive TUI programs in real PTYs — built for AI agents</strong><br>
+  <em>vim, htop, lazygit, dialog, REPLs, database shells, AI TUIs…</em>
 </p>
 
 ---
 
-> [!NOTE]
-> **Built with AI, for AI.** This project was built with the support of an AI agent, planned thoroughly with a tight feedback loop, and reviewed at each step. While it has been tested extensively, edge cases may still exist. Use it in production with the level of caution you apply to any automation that can drive terminal software.
+agent-terminal runs terminal programs in pseudo-terminals owned by a small
+background daemon, and gives you a CLI to type into them, press keys, click,
+wait for the screen to change, and read the screen back as text, ANSI or JSON.
 
-agent-terminal lets AI agents interact with terminal applications through a simple command-line interface. It manages pseudo-terminal (PTY) sessions with VT100 terminal emulation, captures screen state, and provides keyboard and mouse input for navigating terminal user interfaces. Think of it as headless terminal automation for AI workflows.
+- **Behaves like a real terminal.** Output is consumed continuously (programs
+  never stall), terminal queries are answered, and the final screen stays
+  readable after the program exits.
+- **One honest key model.** Vim-style key notation (`'ihello<Esc>:wq<CR>'`).
+  Every key is encoded for the program's current keyboard mode or rejected
+  with an error — modifiers are never silently dropped.
+- **Act and observe in one call.** `send … --until 'Saved' --settle 100`.
+- **Clean machine output.** Results on stdout, errors on stderr, a stable
+  `--json` envelope and meaningful exit codes.
+- **Docs ship in the binary.** `agent-terminal skill` prints the agent guide.
 
-> [!NOTE]
-> **Origin:** `agent-terminal` is derived from the earlier `pilotty` project, and the mascot artwork also comes from `pilotty`.
+## Install
 
-## Features
-
-- **PTY session management**: Spawn and manage terminal applications in background sessions.
-- **Terminal emulation**: VT100 emulation for accurate screen capture and state tracking.
-- **Two-axis snapshot control**: `--format` (encoding: `ansi` or `json`) × `--render` (feature set: `text`, `style`, `color`).
-- **ANSI text output**: `snapshot --format ansi` emits ANSI SGR sequences that recreate terminal appearance.
-- **Token-efficient JSON**: `snapshot --format json --render text` strips all style/color spans for minimum LLM token usage.
-- **Keyboard-first interaction**: Drive TUIs with `press`, `type`, `wait`, `scroll`, and `click` commands.
-- **AI-friendly output**: Structured JSON responses with actionable suggestions on errors.
-- **Multi-session support**: Run multiple terminal apps simultaneously in isolated sessions.
-- **Zero-config daemon**: The daemon auto-starts on first use and auto-stops after 5 minutes idle.
-
-## Why agent-terminal?
-
-[agent-browser](https://github.com/vercel-labs/agent-browser) gives AI agents a browser automation surface. agent-terminal does the same for terminal apps, which makes it useful for TUIs, curses-style dashboards, interactive CLIs, and editor workflows that do not expose a web UI.
-
-## Installation
-
-### GitHub release tarballs (recommended)
-
-Download the `agent-terminal-<target>.tar.gz` asset for your platform from the latest GitHub Release, then extract and install the binary somewhere on your `PATH`:
+**Release tarball** (Linux and macOS, x64 and arm64): download
+`agent-terminal-<target>.tar.gz` from the latest GitHub Release, then
 
 ```bash
 tar -xzf agent-terminal-<target>.tar.gz
 install -m 0755 agent-terminal ~/.local/bin/agent-terminal
 ```
 
-The release also includes `agent-terminal-completions.tar.gz` if you prefer to install generated shell completions from the published artifacts.
-
-### Build from source
-
-Requires [Rust](https://rustup.rs) 1.70+.
+**From source** (stable Rust):
 
 ```bash
-git clone <repository-url> agent-terminal
+git clone https://github.com/cavanaug/agent-terminal
 cd agent-terminal
-cargo build --release -p agent-terminal-cli
-install -m 0755 target/release/agent-terminal ~/.local/bin/agent-terminal
+./install.sh      # cargo install + copies the skills to ~/.agents/skills/
 ```
 
-### Shell completions
-
-Generate completions from the installed binary:
+**Shell completions:**
 
 ```bash
 agent-terminal completions bash > ~/.local/share/bash-completion/completions/agent-terminal
-agent-terminal completions zsh > ~/.zfunc/_agent-terminal
+agent-terminal completions zsh  > ~/.zfunc/_agent-terminal
 agent-terminal completions fish > ~/.config/fish/completions/agent-terminal.fish
 ```
 
-### npm distribution
+Windows is not supported (the runtime needs Unix sockets and POSIX PTYs).
 
-npm distribution is intentionally disabled for now. The supported public install paths are GitHub release tarballs, shell completion artifacts, or building the binary from source.
-
-### Verify installation
+## Quick start
 
 ```bash
-agent-terminal --version
-agent-terminal --help
-```
+# Start a shell with a predictable prompt (the command always goes after --)
+agent-terminal spawn --name sh --env PS1='$ ' -- bash --noprofile --norc -i
 
-## Platform Support
+# Wait until the prompt is on screen
+agent-terminal wait -s sh '$ '
 
-| Platform | Architecture | Status |
-|----------|--------------|--------|
-| macOS | x64 (Intel) | ✅ |
-| macOS | arm64 (Apple Silicon) | ✅ |
-| Linux | x64 | ✅ |
-| Linux | arm64 | ✅ |
-| Windows | - | ❌ Not supported |
+# Run a command and wait for its output, then for the screen to settle
+agent-terminal send -s sh 'echo $((6*7))<CR>' --until 42 --settle 100
 
-Windows is not currently supported because the daemon/runtime model depends on Unix domain sockets and POSIX PTY APIs.
-
-## Quick Start
-
-```bash
-# Spawn a deterministic interactive shell session
-agent-terminal spawn --name shell env PS1='agent-terminal> ' bash --noprofile --norc -i
-
-# Wait for the prompt before sending input
-agent-terminal wait -s shell "agent-terminal> "
-
-# Capture a baseline before triggering a visible change
-HASH=$(agent-terminal snapshot -s shell --format json | jq -r '.content_hash')
-
-# Run one command
-agent-terminal type -s shell "printf 'hello from agent-terminal\n'"
-agent-terminal press -s shell Enter
-
-# Wait for the change to settle, then inspect the result
-agent-terminal snapshot -s shell --await-change "$HASH" --settle 100
-agent-terminal snapshot -s shell --format json --render text
-
-# Compare the current state against the previous saved snapshot
-agent-terminal diff snapshot -s shell
+# Read the screen
+agent-terminal snapshot -s sh
+# session=sh size=80x24 cursor=2,2 visible hash=5f0c1d9e2a7b4c83 status=running
+$ echo $((6*7))
+42
+$
 
 # Clean up
-agent-terminal kill -s shell
-agent-terminal stop
+agent-terminal close sh
 ```
 
-Compatibility spellings remain available for existing scripts: `agent-terminal key ...`, `Ctrl+...`, `Alt+...`, short arrows like `Up`, and `agent-terminal wait-for ...`. New docs and examples use `press` with `Control+...`, `Meta+...`, `Option+...`, and `Arrow...`, plus `wait` for simple text/regex polling, first.
-
-Use `agent-terminal snapshot --await-change <content_hash> --settle <ms>` when you need to wait for the screen to both change and stabilize.
-
-Each `snapshot` command also auto-saves structured history under the resolved workspace at `.agent-terminal/snapshots/<session>/...`. `diff snapshot` uses that workspace-local history by default, and returns a structured `No prior saved snapshot exists...` result the first time a session has no earlier baseline.
-
-`snapshot` remains the structured terminal-state command. `screenshot` is reserved for a future visual capture feature.
-
-Broader command grammar cleanup is intentionally deferred to [M009-HANDOFF.md](./M009-HANDOFF.md) so M008 can standardize the preferred shell lifecycle without changing runtime or protocol semantics.
+Always single-quote arguments that contain key notation: unquoted `<` and `>`
+are shell redirections.
 
 ## Commands
 
-### Session management
+Global options work with every command: `-s, --session NAME|ID`,
+`--instance NAME`, `--json`, `--pretty`.
+
+When `-s` is omitted, the target is the session named `default` if it exists,
+else the only session; otherwise the command fails with `NO_SESSION` or
+`AMBIGUOUS_SESSION`.
+
+### Sessions
 
 ```bash
-agent-terminal spawn <command>           # Spawn a TUI app (for example, vim file.txt)
-agent-terminal spawn --name myapp <cmd>  # Spawn with a custom session name
-agent-terminal spawn --cwd /path cmd     # Spawn in a specific working directory
-agent-terminal kill                      # Kill default session
-agent-terminal kill -s myapp             # Kill specific session
-agent-terminal list-sessions             # List all active sessions
-agent-terminal stop                      # Stop the daemon and all sessions
-agent-terminal daemon                    # Manually start daemon (usually auto-starts)
-agent-terminal examples                  # Show end-to-end workflow example
+agent-terminal spawn -- htop                         # name: default (then s1, s2, …)
+agent-terminal spawn --name ed --size 120x40 -- vim notes.md
+agent-terminal spawn --name t --cwd /srv/app --env RUST_LOG=debug -- cargo run
+agent-terminal spawn --name clean --clean-env --term 16color -- bash
+agent-terminal ls                                    # NAME STATUS PID SIZE AGE COMMAND
+agent-terminal close ed                              # kill if running, then remove
+agent-terminal stop                                  # stop the daemon and every session
 ```
 
-### Screen capture
+| `spawn` option | Meaning |
+|---|---|
+| `--name N` | Session name (`[A-Za-z0-9_-]`, 1–64 chars, not starting with `-`) |
+| `--cwd DIR` | Working directory (default: your current directory) |
+| `--env K=V` | Set a variable (repeatable); the rest of your environment is inherited |
+| `--clean-env` | Inherit only `PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `SHELL` |
+| `--size COLSxROWS` | Terminal size, default `80x24`, max `500x500` |
+| `--term mono\|basic\|16color\|256color\|direct` | Sets `TERM`/`COLORTERM`, default `256color` |
+
+`spawn` prints the session name. Exited sessions keep their final screen and
+stay listed (`exited(0)`, `exited(SIGKILL)`, …) until `close`, or for 10
+minutes.
+
+### Input
+
+| Command | Sends | Use it for |
+|---|---|---|
+| `send STR` | Text **and** keys in vim notation | Most input: `'ihello<Esc>:wq<CR>'` |
+| `type TEXT` | Literal text, nothing interpreted (bracketed paste when the program enabled it) | Pasting arbitrary text, code, paths with `<` or `\` |
+| `press KEY...` | Individual keys | `Enter`, `C-c`, `Down --repeat 5` |
 
 ```bash
-agent-terminal snapshot                                  # ANSI output (default)
-agent-terminal snapshot --format json                    # JSON rows for agent/LLM consumption
-agent-terminal snapshot --format json --render text      # Minimal tokens: text only, no spans
-agent-terminal snapshot --format json --render text,color  # Text + colors, no bold/italic info
-agent-terminal snapshot -s editor                        # Snapshot a specific session
-
-# --format controls encoding
-#   ansi  ANSI-escaped output — renders with color/style in a terminal (default)
-#   json  Structured JSON with a 'rows' array — for LLM/agent consumption
-
-# --render controls what data appears in the output (comma-separated, default: text,style,color)
-#   text   Plain text content (always included)
-#   style  Text attributes: bold, italic, dim, underline, inverse
-#   color  Foreground and background colors
-
-# ANSI output recreates terminal appearance
-agent-terminal snapshot                         # ANSI with full style+color
-agent-terminal snapshot --render text           # ANSI plain text only
-
-# Wait for the screen to change before returning
-HASH=$(agent-terminal snapshot --format json | jq -r '.content_hash')
+agent-terminal send ':wq<CR>'
+agent-terminal send 'ihello<Esc>' --delay 20          # one key/char every 20 ms
+agent-terminal type 'if a < b { x = "C:\new" }'       # arrives exactly as written
 agent-terminal press Enter
-agent-terminal snapshot --await-change $HASH
-agent-terminal snapshot --await-change $HASH --settle 100
-
-# Auto-saved snapshot history lives under the resolved workspace
-# <workspace>/.agent-terminal/snapshots/<session>/...
-
-# Compare current state against the previous saved snapshot
-agent-terminal diff snapshot -s editor
-
-# Compare current state against an explicit saved baseline file
-agent-terminal diff snapshot -s editor --baseline /tmp/base.json
-
-# Compare two saved snapshots without a live session
-agent-terminal diff snapshot --before /tmp/before.json --after /tmp/after.json
+agent-terminal press C-c
+agent-terminal press Tab Tab Enter                    # same as: press 'Tab Tab Enter'
+agent-terminal press Down --repeat 5 --delay 50
+agent-terminal click 10 4                             # row 10, column 4 (0-indexed)
+agent-terminal click @e3                              # element ref from snapshot --elements
+agent-terminal click --text 'Save' --nth 2 --button left --double
+agent-terminal scroll up 5
+agent-terminal resize 120x40                          # or: resize 120 40
 ```
 
-The default workspace is resolved once when you `spawn`: `--cwd` or the caller's current directory becomes the anchor, then agent-terminal promotes that anchor to the nearest git/worktree root when one exists. Later `snapshot` and `diff snapshot` calls reuse that bound workspace unless you pass `--workspace` explicitly.
+`click` needs a program with mouse reporting enabled (otherwise
+`MOUSE_NOT_ENABLED`). `scroll` sends wheel events if mouse reporting is on,
+arrow keys on the alternate screen, and fails with `NOT_SUPPORTED` otherwise.
 
-### Input and interaction
+## Key notation
+
+`send` uses vim notation: text outside `<…>` is typed literally, `<…>` is a
+key. Names and modifiers are case-insensitive.
+
+| Notation | Key |
+|---|---|
+| `<CR>` `<Enter>` `<Esc>` `<Tab>` `<BS>` `<Del>` `<Space>` | Named keys |
+| `<Up>` `<Down>` `<Left>` `<Right>` `<Home>` `<End>` `<PageUp>` `<PageDown>` `<Insert>` `<F1>`…`<F12>` | Navigation and function keys |
+| `<C-x>` `<M-x>` / `<A-x>` `<S-x>` `<D-x>` | Ctrl, Alt/Meta, Shift, Super; combinable: `<C-S-Up>` |
+| `<lt>` | A literal `<` |
+
+- A `<` that doesn't form a token (`a < b`) is plain text; a well-formed token
+  with an unknown name (`<Foo>`) is an error (`UNKNOWN_KEY`) with a suggestion.
+- `<C-a>` equals `<C-A>`; `<M-a>` differs from `<M-A>` (Alt+Shift+a).
+- `press` also accepts tmux (`C-x`, `M-Left`), Playwright (`Control+Shift+ArrowUp`,
+  `Ctrl+c`, `Control++`) and dash-word (`Ctrl-c`, `Shift-Tab`) spellings, bare
+  names (`Enter`, `ArrowUp`, `Plus`) and single characters (`q`, `:`).
+- Combinations a classic terminal can't distinguish — `C-S-c`, `S-Enter`,
+  `C-Enter`, `C-Tab`, `C-1`, `S-1`, `S-Space`, anything with Super — fail with
+  `UNSUPPORTED_KEY` unless the program enabled the kitty keyboard protocol or
+  xterm modifyOtherKeys, in which case they are encoded in that protocol.
+
+Full reference: `agent-terminal skill agent-terminal/references/key-notation`.
+
+## Observe flags
+
+`send`, `type`, `press`, `click`, `scroll` and `resize` can wait for the
+result in the same call:
+
+| Flag | Waits until |
+|---|---|
+| `--until TEXT` | `TEXT` appears on screen |
+| `--until-regex RE` | `RE` matches the screen |
+| `--until-change` | the screen differs from just before the input was written |
+| `--settle MS` | the screen has been quiet for `MS` (after the condition above, if any) |
+| `-t, --timeout MS` | total budget, default 30000 |
+| `--snapshot` | then print a snapshot (under `data.snapshot` with `--json`) |
 
 ```bash
-agent-terminal type "hello"
-agent-terminal press Enter
-agent-terminal press Control+C
-agent-terminal press Meta+F
-agent-terminal press ArrowUp
-agent-terminal press F1
-agent-terminal press Tab
-agent-terminal press Escape
-agent-terminal press "Control+X m"
-agent-terminal press "Escape : w q Enter"
-agent-terminal press "a b c" --delay 50
-agent-terminal click 10 5
-agent-terminal scroll up
-agent-terminal scroll down 5
+agent-terminal press Enter --until-change --settle 100 --snapshot
+agent-terminal send 'make test<CR>' --until-regex 'passed|failed' -t 120000
 ```
 
-Compatibility spellings: `key`, `Ctrl+...`, `Alt+...`, and short arrows like `Up` still work. Prefer `press` with `Control+...`, `Meta+...`, `Option+...`, and `Arrow...` when writing new examples or prompts.
+On timeout the command exits 4 (`TIMEOUT`); the input **was** sent.
 
-### Terminal control
+## wait
 
 ```bash
-agent-terminal resize 120 40
-agent-terminal wait "Ready"
-agent-terminal wait "Error" --regex
-agent-terminal wait "Done" -t 5000
+agent-terminal wait 'Ready'                 # text appears
+agent-terminal wait --regex 'error|warning' # regex matches
+agent-terminal wait 'Loading' --gone        # text disappears
+agent-terminal wait --change                # screen changes after the last input
+agent-terminal wait --change 5f0c1d9e2a7b4c83   # screen hash differs from this one
+agent-terminal wait --stable 500            # unchanged for 500 ms
+agent-terminal wait 'Done' --stable 200     # condition first, then stable
+agent-terminal wait --exit -t 60000         # program exits
+agent-terminal wait 'Ready' --snapshot      # print the screen when done
 ```
 
-Prefer `agent-terminal wait` for literal text or regex polling. `agent-terminal wait-for ...` remains available as a compatibility alias for existing scripts.
+One primary condition (text, `--regex`, `--change` or `--exit`), or
+`--stable` alone. Default timeout 30000 ms. Waits are event-driven, not
+polled. Waiting for text on an exited session checks the final screen once
+and fails with `SESSION_EXITED` if it isn't there.
 
-Use `agent-terminal snapshot --await-change <content_hash> --settle <ms>` when you need to wait for the screen to both change and stabilize.
+## snapshot
 
-## Snapshot Output
+```bash
+agent-terminal snapshot                          # ansi on a terminal, text when piped
+agent-terminal snapshot --format text -n         # numbered rows: " 4│…"
+agent-terminal snapshot --format json --rows -5: # last five rows, structured
+agent-terminal snapshot --format json --render text   # no style spans
+agent-terminal snapshot --elements               # detect buttons/inputs/toggles
+agent-terminal snapshot --no-header
+agent-terminal snapshot --save                   # also write the JSON snapshot to disk
+agent-terminal snapshot --save=/tmp/before.json
+```
 
-The `snapshot --format json` command returns structured data about the terminal screen. Each row is represented as an entry in the `rows` array; spans only appear when style/color data is present.
+- `--format text|json|ansi` (`json` by default with `--json`).
+- `--render text,style,color` selects style data for `ansi`/`json`.
+- `--rows A:B` is half-open and Python-like (`0:5`, `20:35`, `-5:`).
+- Text and ANSI start with a header line, e.g.
+  `# session=sh size=80x24 cursor=6,0 visible hash=0123456789abcdef status=running`
+  (`status=exited(0)` after exit). With `--elements`, lines like
+  `# @e2 button 0,8 w=8 "[Cancel]"` are appended.
+- `--save` writes the full JSON snapshot to `PATH`, or to
+  `$XDG_STATE_HOME/agent-terminal/snapshots/{session}/{timestamp}.json`
+  (50 most recent kept). The path goes to stderr (`data.saved` with `--json`).
+
+### JSON schema 1
 
 ```json
-{
-  "type": "screen_state",
-  "snapshot_id": 42,
-  "size": { "cols": 80, "rows": 24 },
-  "cursor": { "row": 5, "col": 10, "visible": true },
-  "rows": [
-    {
-      "r": 0,
-      "t": "ERROR normal blue",
-      "spans": [
-        { "c": 0, "l": 5, "s": { "fg": 1, "b": true } },
-        { "c": 13, "l": 4, "s": { "fg": 4 } }
-      ]
-    },
-    { "r": 1, "t": "dim text", "spans": [{ "c": 0, "l": 8, "s": { "d": true } }] }
-  ],
-  "elements": [
-    { "kind": "toggle", "row": 0, "col": 9, "width": 3, "text": "[x]", "confidence": 1.0, "checked": true },
-    { "kind": "button", "row": 1, "col": 9, "width": 4, "text": "[OK]", "confidence": 0.8 }
-  ],
-  "content_hash": 12345678901234567890
-}
+{"schema":1,"session":"sh","snapshot_id":7,"size":{"cols":80,"rows":24},
+ "term":"xterm-256color","status":"running",
+ "cursor":{"row":6,"col":0,"visible":true},"hash":"0123456789abcdef",
+ "rows":[{"r":0,"t":"P>"},{"r":1,"t":"x","spans":[{"c":0,"l":1,"s":{"b":true}}]}],
+ "elements":[{"ref":"e1","kind":"button","row":1,"col":9,"width":4,"text":"[OK]","confidence":0.8}]}
 ```
 
-Row fields: `r` = row index, `t` = text content, `spans` = optional style/color spans.
-Span fields: `c` = start column, `l` = length, `s` = style object.
-Style fields (`s`): `fg`/`bg` = color index, `b` = bold, `i` = italic, `d` = dim, `u` = underline, `v` = inverse. All fields are optional and omitted when not set.
+- Blank rows are omitted; `size.rows` is authoritative.
+- `status` is `running` or `exited`; exited snapshots add `exit_code` (normal
+  exit) or `signal` (e.g. `"SIGKILL"`).
+- `hash`: 16 hex chars over size, cursor, and every cell's text, style and
+  colours — style-only and cursor-only changes change it.
+- Spans: `c` column, `l` length (display columns), `s` style: `fg`/`bg`
+  (index or `"#rrggbb"`), `b` bold, `i` italic, `d` dim, `u` underline,
+  `v` inverse.
+- `elements` only with `--elements`. Refs (`e1`, `e2`, …) are per snapshot;
+  `click @eN` uses the last `--elements` snapshot of that session.
 
-### Two-axis snapshot control
-
-Snapshot output is controlled by two independent flags:
-
-| Flag | Values | Description |
-|------|--------|-------------|
-| `--format` | `ansi` (default), `json` | Output encoding |
-| `--render` | `text,style,color` (default) | Comma-separated feature set |
-
-**`--render` features:**
-
-| Feature | Description |
-|---------|-------------|
-| `text` | Plain text content (always included) |
-| `style` | Text attributes: bold, italic, dim, underline, inverse |
-| `color` | Foreground and background colors |
-
-**Token budget examples for LLM/agent use:**
+## diff
 
 ```bash
-agent-terminal snapshot --format json                          # Full JSON (default render)
-agent-terminal snapshot --format json --render text            # Minimum tokens: text only
-agent-terminal snapshot --format json --render text,color      # Text + colors, no style attrs
-agent-terminal snapshot --format json --render text,style,color  # All data (same as default)
+agent-terminal diff                                  # vs the last snapshot returned
+agent-terminal diff --against /tmp/before.json       # vs a saved snapshot
+agent-terminal diff --before a.json --after b.json   # two files, no daemon needed
+agent-terminal diff --format json
 ```
 
-**jq recipes:**
+The daemon remembers the last snapshot it returned for each session (any
+format); a plain `diff` compares against it and then makes the current screen
+the new baseline. The first `diff` reports "no previous snapshot; baseline
+recorded". `--against` leaves the baseline alone. Text output is a unified
+diff over row text plus `# cursor 6,0 -> 7,2` and `# style changed rows: 3,4`
+lines.
+
+```
+@@ -1,1 +1,2 @@
+-$
++$ ls
++Cargo.toml  README.md  crates
+```
+
+## batch
+
+Run several steps over one daemon connection:
 
 ```bash
-# All row text as an array
-agent-terminal snapshot --format json | jq '[.rows[].t]'
+agent-terminal -s sh batch "send 'ls<CR>' --settle 200" "snapshot --format text"
 
-# Find a specific row by index
-agent-terminal snapshot --format json | jq '.rows[] | select(.r == 5)'
-
-# Find rows containing "error"
-agent-terminal snapshot --format json | jq '.rows[] | select(.t | contains("error"))'
+printf '%s\n' '["send","ls<CR>","--settle","200"]' 'snapshot' | agent-terminal -s sh batch
 ```
 
-### ANSI output
+Each argument (or stdin line) is a command line split with shell rules, or a
+JSON array of argv strings. Global flags given to `batch` apply to every step
+unless a step overrides them. It stops at the first failure (`--keep-going`
+to continue); the exit code is the first failing step's code. With `--json`
+the output is one line: `{"ok":…,"data":{"steps":[envelope,…]}}`.
 
-`--format ansi` (the default) emits ANSI SGR escape sequences that recreate the terminal's visual appearance. Use `--render` to control which attributes are included:
+## Output and exit codes
+
+Text mode: input and `wait` commands print nothing on success (unless
+`--snapshot`), `spawn` prints the session name, `ls` prints a table. Errors go
+to stderr:
+
+```
+error[CODE]: what went wrong
+hint: what to do about it        (when there is one)
+```
+
+`--json` (or `AGENT_TERMINAL_JSON=1`) prints exactly one line on stdout:
+`{"ok":true,"data":{…}}` or
+`{"ok":false,"error":{"code":"…","message":"…","hint":"…"}}`.
+Add `--pretty` to indent it.
+
+| Exit | Codes |
+|---|---|
+| 0 | success |
+| 1 | `SPAWN_FAILED`, `WRITE_FAILED`, `INTERNAL` |
+| 2 | `INVALID_INPUT`, `UNKNOWN_KEY`, `UNSUPPORTED_KEY`, usage errors |
+| 3 | `SESSION_NOT_FOUND`, `NO_SESSION`, `AMBIGUOUS_SESSION`, `DUPLICATE_SESSION`, `STALE_REF`, `NOT_FOUND` |
+| 4 | `TIMEOUT` |
+| 5 | `SESSION_EXITED` |
+| 6 | `DAEMON_UNAVAILABLE`, `PROTOCOL_MISMATCH` |
+| 7 | `MOUSE_NOT_ENABLED`, `NOT_SUPPORTED` |
+
+## Runtime
+
+```
+agent-terminal (CLI) ── Unix socket ──▶ daemon (auto-started)
+                                          ├── session "sh"  (bash)
+                                          └── session "ed"  (vim)
+```
+
+- The daemon starts on first use and exits after 5 minutes with no running
+  sessions and no connections. `stop` ends it (and every session) now.
+- **Instance**: each daemon is an instance (`--instance NAME`, default
+  `default`). Separate instances are fully independent — useful for parallel
+  test runs.
+- **Runtime dir**: `$AGENT_TERMINAL_SOCKET_DIR`, else
+  `$XDG_RUNTIME_DIR/agent-terminal`, else `$TMPDIR/agent-terminal-$UID`
+  (`/tmp/agent-terminal-$UID`). It holds `{instance}.sock`, `.lock`, `.pid`
+  and the daemon log `{instance}.log`.
+- Spawned programs get your environment and current directory (minus
+  `AGENT_TERMINAL_*` variables), not the daemon's.
+- After an upgrade, a daemon from another version is replaced automatically
+  when it has no running sessions; otherwise you get `PROTOCOL_MISMATCH` —
+  run `agent-terminal stop` (this kills its sessions).
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_TERMINAL_SESSION` | Default for `-s` (the PTY session) |
+| `AGENT_TERMINAL_INSTANCE` | Default for `--instance` (the daemon) |
+| `AGENT_TERMINAL_JSON` | `1` = same as `--json` |
+| `AGENT_TERMINAL_SOCKET_DIR` | Runtime directory override |
+| `AGENT_TERMINAL_LOG` | Client log filter (`EnvFilter` syntax, to stderr; default `warn`), falls back to `RUST_LOG` |
+
+## Usage with AI agents
+
+The agent guide is built in:
 
 ```bash
-agent-terminal snapshot                             # ANSI with full style+color
-agent-terminal snapshot --render text               # ANSI plain text (no SGR codes)
-agent-terminal snapshot | less -R                   # Pipe into a pager
+agent-terminal skill                 # the main guide (SKILL.md)
+agent-terminal skill --list          # all bundled docs
+agent-terminal skill agent-terminal-nvim
 ```
 
-## Snapshot History And Diff
-
-Every `snapshot` capture is still returned immediately on stdout, but it is also auto-saved into workspace-local history:
-
-```text
-<workspace>/.agent-terminal/snapshots/<session>/
-```
-
-Default behavior:
-
-- `snapshot` captures current terminal state, prints it, and saves it.
-- `diff snapshot` captures current state, compares it to the latest previously saved snapshot for the same session in the same workspace, and returns structured JSON.
-- If no prior saved baseline exists yet, `diff snapshot` returns a structured `No prior saved snapshot exists for this session in the resolved workspace` result instead of failing hard.
-
-Examples:
-
-```bash
-# Save a baseline in workspace-local history
-agent-terminal snapshot -s shell --format json --render text
-
-# Compare current state against the previous saved snapshot
-agent-terminal diff snapshot -s shell
-
-# Override the workspace for a single operation
-agent-terminal snapshot -s shell --workspace /tmp/review --format json
-agent-terminal diff snapshot -s shell --workspace /tmp/review
-
-# Compare against an explicit saved baseline file
-agent-terminal diff snapshot -s shell --baseline /tmp/review/base.json
-
-# Compare two saved snapshot files without a live session
-agent-terminal diff snapshot --before /tmp/review/before.json --after /tmp/review/after.json
-```
-
-## Runtime and Daemon
-
-agent-terminal uses a daemon architecture similar to agent-browser:
-
-```
-┌─────────────┐     Unix Socket      ┌─────────────────┐
-│   CLI       │ ──────────────────▶  │     Daemon      │
-│agent-terminal│    JSON-line        │  (auto-started) │
-└─────────────┘                      └─────────────────┘
-                                              │
-                                     ┌────────┴────────┐
-                                     ▼                 ▼
-                              ┌───────────┐     ┌───────────┐
-                              │  Session  │     │  Session  │
-                              │  (htop)   │     │  (vim)    │
-                              └───────────┘     └───────────┘
-```
-
-- **Auto-start**: The daemon starts automatically on the first command.
-- **Auto-stop**: The daemon shuts down after 5 minutes with no active sessions.
-- **Session cleanup**: Sessions are removed when their child process exits.
-- **Shared state**: Multiple CLI invocations can address the same named session.
-- **Clean shutdown**: `agent-terminal stop` gracefully terminates all sessions.
-
-### Runtime paths
-
-The daemon socket directory is resolved in this priority order:
-
-1. `$AGENT_TERMINAL_SOCKET_DIR/{session}.sock`
-2. `$XDG_RUNTIME_DIR/agent-terminal/{session}.sock`
-3. `~/.agent-terminal/{session}.sock`
-4. `/tmp/agent-terminal/{session}.sock`
-
-Related public environment variables:
-
-| Variable | Description |
-|----------|-------------|
-| `AGENT_TERMINAL_SESSION` | Default session name |
-| `AGENT_TERMINAL_SOCKET_DIR` | Override socket directory |
-| `RUST_LOG` | Logging level (for example `debug`, `info`) |
-
-### Example daemon-backed workflow
-
-```bash
-# Spawn a named shell session with an explicit prompt
-agent-terminal spawn --name shell env PS1='agent-terminal> ' bash --noprofile --norc -i
-
-# Wait for the prompt before sending input
-agent-terminal wait -s shell "agent-terminal> "
-
-# Capture a baseline hash, then trigger visible output
-HASH=$(agent-terminal snapshot -s shell --format json | jq -r '.content_hash')
-agent-terminal type -s shell "printf 'hello from agent-terminal\n'"
-agent-terminal press -s shell Enter
-
-# Wait for the output to change and settle, then inspect it
-agent-terminal snapshot -s shell --await-change "$HASH" --settle 100
-agent-terminal snapshot -s shell --format json --render text
-
-# Compare against the prior saved snapshot for the same session/workspace
-agent-terminal diff snapshot -s shell
-
-# Clean up the session and daemon explicitly
-agent-terminal kill -s shell
-agent-terminal stop
-```
-
-## Usage with AI Agents
-
-### Just tell the agent to use it
-
-Most coding agents can work directly from the CLI help:
-
-```text
-Use agent-terminal to drive one shell session end to end. Start with agent-terminal examples or --help, then follow the lifecycle: spawn a named shell with an explicit prompt, wait for readiness, type a command, press Enter, snapshot --await-change --settle after the visible change, and clean up with kill then stop.
-```
-
-### Add an instruction snippet to AGENTS.md / CLAUDE.md
+`./install.sh` also copies the skills to `~/.agents/skills/`. Or add a line to
+your `AGENTS.md` / `CLAUDE.md`:
 
 ```markdown
-## Terminal Automation
-
-Use `agent-terminal` for TUI automation. Run `agent-terminal examples` or `agent-terminal --help` before the first interaction.
-
-Preferred shell lifecycle:
-1. `agent-terminal spawn --name shell env PS1='agent-terminal> ' bash --noprofile --norc -i` - Start a deterministic shell session.
-2. `agent-terminal wait -s shell "agent-terminal> "` - Wait for the prompt before sending input.
-3. `HASH=$(agent-terminal snapshot -s shell --format json | jq -r '.content_hash')` - Capture a baseline before the next visible change.
-4. `agent-terminal type -s shell "printf 'hello from agent-terminal\n'"` then `agent-terminal press -s shell Enter` - Trigger one command.
-5. `agent-terminal snapshot -s shell --await-change "$HASH" --settle 100` - Wait for the screen to change and stabilize.
-6. `agent-terminal snapshot -s shell --format json --render text` - Read the updated terminal state (minimal tokens).
-7. `agent-terminal diff snapshot -s shell` - Compare the current state against the prior saved snapshot for the same workspace-bound session.
-8. `agent-terminal kill -s shell` then `agent-terminal stop` - Clean up explicitly when done.
-
-Snapshot history is stored under `<workspace>/.agent-terminal/snapshots/<session>/...`, and `snapshot` remains the structured-state command. `screenshot` is reserved for future visual capture.
-
-Compatibility spellings remain available for existing scripts: `agent-terminal key ...`, `Ctrl+...`, `Alt+...`, short arrows like `Up`, and `agent-terminal wait-for ...`.
-Deferred broader grammar work lives in [M009-HANDOFF.md](./M009-HANDOFF.md).
+Use `agent-terminal` to drive terminal UIs. Run `agent-terminal skill` once before the first use.
 ```
 
-### Example: AI TUI interaction
+## Upgrading from 0.2
 
-For AI-powered terminal apps that stream responses:
+v0.3 is a breaking redesign of the CLI. See [CHANGELOG.md](./CHANGELOG.md)
+for the old → new command table.
 
-```bash
-agent-terminal spawn --name ai opencode
-agent-terminal wait -s ai "Ask anything" -t 15000
-HASH=$(agent-terminal snapshot -s ai --format json | jq -r '.content_hash')
-agent-terminal type -s ai "write a haiku about rust"
-agent-terminal press -s ai Enter
-agent-terminal snapshot -s ai --await-change "$HASH" --settle 3000 -t 60000
-agent-terminal scroll -s ai up 10
-agent-terminal snapshot -s ai --format json --render text
-agent-terminal kill -s ai
-```
+## Origin
 
-## Key Combinations
-
-Preferred contract: use `agent-terminal press` and spell modifiers/arrows as `Control+...`, `Meta+...`, `Option+...`, and `Arrow...` in new docs, prompts, and scripts.
-
-Compatibility spellings: `key`, `Ctrl+...`, `Alt+...`, and short arrows like `Up` still work for existing scripts.
-
-| Surface | Preferred examples | Compatibility notes |
-|---------|--------------------|---------------------|
-| Named keys | `Enter`, `Tab`, `Escape`, `Space`, `Backspace` | Case insensitive aliases like `Return` = `Enter`, `Esc` = `Escape` still work |
-| Arrow keys | `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight` | Short forms like `Up`, `Down`, `Left`, `Right` still parse |
-| Navigation | `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete` | Also: `PgUp`, `PgDn`, `Ins`, `Del` |
-| Function keys | `F1` - `F12` | Unchanged |
-| Modifier combos | `Control+C`, `Meta+F`, `Option+F`, `Shift+A` | `Ctrl+C` and `Alt+F` remain supported |
-| Combined modifiers | `Control+Option+C` | Short-form combinations like `Ctrl+Alt+C` still parse |
-| Special | `Plus` | Literal `+` character |
-| Sequences | `"Control+X m"`, `"Escape : w q Enter"` | Space-separated keys |
-
-## Contributing
-
-Contributions are welcome. Before opening a change, run the project checks that match your scope (for example `cargo fmt`, `cargo clippy --all --all-features`, targeted tests, and any README/runtime audits touched by your changes).
+agent-terminal is derived from [pilotty](https://github.com/msmps/pilotty) by
+Matt Simpson; the mascot artwork comes from pilotty too. Inspired by
+[agent-browser](https://github.com/vercel-labs/agent-browser). Built on
+[vt100](https://crates.io/crates/vt100) and
+[portable-pty](https://crates.io/crates/portable-pty).
 
 ## License
 
-MIT
-
-## Acknowledgments
-
-- Inspired by [agent-browser](https://github.com/vercel-labs/agent-browser) by Vercel Labs
-- Built with [vt100](https://crates.io/crates/vt100) for terminal emulation
-- Built with [portable-pty](https://crates.io/crates/portable-pty) for PTY management
+MIT — see [LICENSE](./LICENSE).
