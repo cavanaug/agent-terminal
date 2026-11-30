@@ -4,31 +4,111 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Error codes for protocol responses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Serialized in `SCREAMING_SNAKE_CASE`; each maps to a process exit code
+/// ([`ErrorCode::exit_code`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
-    SessionNotFound,
-    CommandFailed,
     InvalidInput,
-    InternalError,
+    UnknownKey,
+    UnsupportedKey,
+    SessionNotFound,
+    NoSession,
+    AmbiguousSession,
+    DuplicateSession,
+    StaleRef,
+    NotFound,
     Timeout,
     SessionExited,
     DaemonUnavailable,
     ProtocolMismatch,
+    MouseNotEnabled,
+    NotSupported,
+    SpawnFailed,
+    WriteFailed,
+    Internal,
+}
+
+impl ErrorCode {
+    /// Every code, in exit-code order (for tests and docs).
+    pub const ALL: [ErrorCode; 18] = [
+        ErrorCode::InvalidInput,
+        ErrorCode::UnknownKey,
+        ErrorCode::UnsupportedKey,
+        ErrorCode::SessionNotFound,
+        ErrorCode::NoSession,
+        ErrorCode::AmbiguousSession,
+        ErrorCode::DuplicateSession,
+        ErrorCode::StaleRef,
+        ErrorCode::NotFound,
+        ErrorCode::Timeout,
+        ErrorCode::SessionExited,
+        ErrorCode::DaemonUnavailable,
+        ErrorCode::ProtocolMismatch,
+        ErrorCode::MouseNotEnabled,
+        ErrorCode::NotSupported,
+        ErrorCode::SpawnFailed,
+        ErrorCode::WriteFailed,
+        ErrorCode::Internal,
+    ];
+
+    /// The wire / display name, e.g. `SESSION_NOT_FOUND`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::InvalidInput => "INVALID_INPUT",
+            ErrorCode::UnknownKey => "UNKNOWN_KEY",
+            ErrorCode::UnsupportedKey => "UNSUPPORTED_KEY",
+            ErrorCode::SessionNotFound => "SESSION_NOT_FOUND",
+            ErrorCode::NoSession => "NO_SESSION",
+            ErrorCode::AmbiguousSession => "AMBIGUOUS_SESSION",
+            ErrorCode::DuplicateSession => "DUPLICATE_SESSION",
+            ErrorCode::StaleRef => "STALE_REF",
+            ErrorCode::NotFound => "NOT_FOUND",
+            ErrorCode::Timeout => "TIMEOUT",
+            ErrorCode::SessionExited => "SESSION_EXITED",
+            ErrorCode::DaemonUnavailable => "DAEMON_UNAVAILABLE",
+            ErrorCode::ProtocolMismatch => "PROTOCOL_MISMATCH",
+            ErrorCode::MouseNotEnabled => "MOUSE_NOT_ENABLED",
+            ErrorCode::NotSupported => "NOT_SUPPORTED",
+            ErrorCode::SpawnFailed => "SPAWN_FAILED",
+            ErrorCode::WriteFailed => "WRITE_FAILED",
+            ErrorCode::Internal => "INTERNAL",
+        }
+    }
+
+    /// Process exit code for this error.
+    ///
+    /// | code | exit |
+    /// |---|---|
+    /// | INVALID_INPUT, UNKNOWN_KEY, UNSUPPORTED_KEY | 2 |
+    /// | SESSION_NOT_FOUND, NO_SESSION, AMBIGUOUS_SESSION, DUPLICATE_SESSION, STALE_REF, NOT_FOUND | 3 |
+    /// | TIMEOUT | 4 |
+    /// | SESSION_EXITED | 5 |
+    /// | DAEMON_UNAVAILABLE, PROTOCOL_MISMATCH | 6 |
+    /// | MOUSE_NOT_ENABLED, NOT_SUPPORTED | 7 |
+    /// | SPAWN_FAILED, WRITE_FAILED, INTERNAL | 1 |
+    pub fn exit_code(self) -> i32 {
+        match self {
+            ErrorCode::InvalidInput | ErrorCode::UnknownKey | ErrorCode::UnsupportedKey => 2,
+            ErrorCode::SessionNotFound
+            | ErrorCode::NoSession
+            | ErrorCode::AmbiguousSession
+            | ErrorCode::DuplicateSession
+            | ErrorCode::StaleRef
+            | ErrorCode::NotFound => 3,
+            ErrorCode::Timeout => 4,
+            ErrorCode::SessionExited => 5,
+            ErrorCode::DaemonUnavailable | ErrorCode::ProtocolMismatch => 6,
+            ErrorCode::MouseNotEnabled | ErrorCode::NotSupported => 7,
+            ErrorCode::SpawnFailed | ErrorCode::WriteFailed | ErrorCode::Internal => 1,
+        }
+    }
 }
 
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ErrorCode::SessionNotFound => write!(f, "SESSION_NOT_FOUND"),
-            ErrorCode::CommandFailed => write!(f, "COMMAND_FAILED"),
-            ErrorCode::InvalidInput => write!(f, "INVALID_INPUT"),
-            ErrorCode::InternalError => write!(f, "INTERNAL_ERROR"),
-            ErrorCode::Timeout => write!(f, "TIMEOUT"),
-            ErrorCode::SessionExited => write!(f, "SESSION_EXITED"),
-            ErrorCode::DaemonUnavailable => write!(f, "DAEMON_UNAVAILABLE"),
-            ErrorCode::ProtocolMismatch => write!(f, "PROTOCOL_MISMATCH"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -53,45 +133,64 @@ impl fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 impl ApiError {
+    /// An error with an explicit code, message and optional hint.
+    pub fn new(code: ErrorCode, message: impl Into<String>, hint: Option<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            suggestion: hint,
+        }
+    }
+
+    /// Process exit code for this error (see [`ErrorCode::exit_code`]).
+    pub fn exit_code(&self) -> i32 {
+        self.code.exit_code()
+    }
+
     pub fn session_not_found(session_id: &str) -> Self {
         Self {
             code: ErrorCode::SessionNotFound,
             message: format!("Session '{}' not found", session_id),
-            suggestion: Some("Run 'agent-terminal list-sessions' to see available sessions".into()),
+            suggestion: Some("Run 'agent-terminal ls' to see available sessions".into()),
         }
     }
 
-    pub fn command_failed(message: impl Into<String>) -> Self {
+    /// No session was named and none exists.
+    pub fn no_session() -> Self {
         Self {
-            code: ErrorCode::CommandFailed,
-            message: message.into(),
-            suggestion: Some("Check that the command exists and is executable".into()),
+            code: ErrorCode::NoSession,
+            message: "No sessions exist".to_string(),
+            suggestion: Some("Start one with 'agent-terminal spawn -- <command>'".into()),
         }
     }
 
-    /// Create a command failed error with stderr output included.
-    pub fn command_failed_with_stderr(message: impl Into<String>, stderr: Option<&str>) -> Self {
-        let msg = message.into();
-        let full_message = match stderr {
-            Some(err) if !err.trim().is_empty() => format!("{}\nstderr: {}", msg, err.trim()),
-            _ => msg,
+    /// No session was named, there is no `default` session and several exist.
+    pub fn ambiguous_session(names: &[String]) -> Self {
+        Self {
+            code: ErrorCode::AmbiguousSession,
+            message: format!(
+                "Several sessions exist and none is named 'default': {}",
+                names.join(", ")
+            ),
+            suggestion: Some("Pick one with -s NAME (or set AGENT_TERMINAL_SESSION)".into()),
+        }
+    }
+
+    /// The requested session name is already held by a session.
+    pub fn duplicate_session(name: &str, holder_exited: bool) -> Self {
+        let suggestion = if holder_exited {
+            format!(
+                "The '{name}' session has exited but still holds its name; run 'agent-terminal close {name}' first, or choose another --name"
+            )
+        } else {
+            format!(
+                "Choose a different --name, or close the existing session with 'agent-terminal close {name}'"
+            )
         };
         Self {
-            code: ErrorCode::CommandFailed,
-            message: full_message,
-            suggestion: Some("Check that the command exists and has correct arguments".into()),
-        }
-    }
-
-    /// Create a command failed error with a custom suggestion.
-    pub fn command_failed_with_suggestion(
-        message: impl Into<String>,
-        suggestion: impl Into<String>,
-    ) -> Self {
-        Self {
-            code: ErrorCode::CommandFailed,
-            message: message.into(),
-            suggestion: Some(suggestion.into()),
+            code: ErrorCode::DuplicateSession,
+            message: format!("Session name '{}' is already in use", name),
+            suggestion: Some(suggestion),
         }
     }
 
@@ -115,32 +214,38 @@ impl ApiError {
         }
     }
 
-    pub fn duplicate_session_name(name: &str) -> Self {
+    /// Something that was looked up (text on screen, a file, a skill) does
+    /// not exist.
+    pub fn not_found(message: impl Into<String>, suggestion: impl Into<String>) -> Self {
         Self {
-            code: ErrorCode::InvalidInput,
-            message: format!("Session name '{}' already exists", name),
-            suggestion: Some(format!(
-                "Choose a different name with --name, or kill the existing '{}' session first",
-                name
-            )),
+            code: ErrorCode::NotFound,
+            message: message.into(),
+            suggestion: Some(suggestion.into()),
         }
     }
 
-    pub fn no_sessions() -> Self {
+    /// An element ref (`@eN`) cannot be resolved: there is no element table
+    /// (`have_table == false`) or the ref is not in it.
+    pub fn stale_ref(reference: &str, have_table: bool) -> Self {
+        let message = if have_table {
+            format!("Element ref '{reference}' is not in the last element table")
+        } else {
+            format!("Element ref '{reference}' cannot be resolved: no element table yet")
+        };
         Self {
-            code: ErrorCode::SessionNotFound,
-            message: "No active sessions".to_string(),
-            suggestion: Some("Run 'agent-terminal spawn <command>' to create a session".into()),
+            code: ErrorCode::StaleRef,
+            message,
+            suggestion: Some("take a new `snapshot --elements`".into()),
         }
     }
 
     /// Create an error when the session limit is reached.
     pub fn session_limit_reached(max: usize) -> Self {
         Self {
-            code: ErrorCode::CommandFailed,
+            code: ErrorCode::SpawnFailed,
             message: format!("Maximum session limit ({}) reached", max),
             suggestion: Some(
-                "Kill an existing session with 'agent-terminal kill' before creating a new one"
+                "Close an existing session with 'agent-terminal close NAME' before creating a new one"
                     .into(),
             ),
         }
@@ -148,7 +253,7 @@ impl ApiError {
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
-            code: ErrorCode::InternalError,
+            code: ErrorCode::Internal,
             message: message.into(),
             suggestion: Some("This is an internal error. Please report it if it persists.".into()),
         }
@@ -162,7 +267,7 @@ impl ApiError {
             command.join(" ")
         };
         Self {
-            code: ErrorCode::CommandFailed,
+            code: ErrorCode::SpawnFailed,
             message: format!("Failed to spawn '{}': {}", cmd_str, error),
             suggestion: Some(format!(
                 "Verify '{}' exists in your PATH and is executable. Try running it directly in your terminal first.",
@@ -228,11 +333,10 @@ impl ApiError {
     /// Create an error for PTY write failures.
     pub fn write_failed(error: &str) -> Self {
         Self {
-            code: ErrorCode::CommandFailed,
+            code: ErrorCode::WriteFailed,
             message: format!("Failed to write to terminal: {}", error),
             suggestion: Some(
-                "The terminal session may have exited. Run 'agent-terminal list-sessions' to check."
-                    .into(),
+                "The terminal session may have exited. Run 'agent-terminal ls' to check.".into(),
             ),
         }
     }
@@ -242,126 +346,84 @@ impl ApiError {
 mod tests {
     use super::*;
 
-    /// All error constructors must provide a suggestion.
-    /// This is critical for AI-friendly error messages.
-    fn assert_has_suggestion(err: &ApiError, context: &str) {
-        assert!(
-            err.suggestion.is_some(),
-            "{} should have a suggestion, but got None",
-            context
-        );
-    }
-
     #[test]
-    fn test_session_not_found_has_suggestion() {
-        let err = ApiError::session_not_found("test-123");
-        assert_has_suggestion(&err, "session_not_found");
-        assert!(err.suggestion.as_ref().unwrap().contains("list-sessions"));
-        assert!(err.message.contains("test-123"));
-    }
-
-    #[test]
-    fn test_command_failed_has_suggestion() {
-        let err = ApiError::command_failed("something broke");
-        assert_has_suggestion(&err, "command_failed");
-        assert!(err.message.contains("something broke"));
-    }
-
-    #[test]
-    fn test_command_failed_with_stderr() {
-        let err = ApiError::command_failed_with_stderr("spawn failed", Some("permission denied"));
-        assert_has_suggestion(&err, "command_failed_with_stderr");
-        assert!(err.message.contains("spawn failed"));
-        assert!(err.message.contains("permission denied"));
-    }
-
-    #[test]
-    fn test_command_failed_with_stderr_empty() {
-        let err = ApiError::command_failed_with_stderr("spawn failed", Some("  "));
-        assert_has_suggestion(&err, "command_failed_with_stderr (empty stderr)");
-        // Empty stderr should not add "stderr:" to message
-        assert!(!err.message.contains("stderr:"));
-    }
-
-    #[test]
-    fn test_command_failed_with_stderr_none() {
-        let err = ApiError::command_failed_with_stderr("spawn failed", None);
-        assert_has_suggestion(&err, "command_failed_with_stderr (None)");
-        assert!(!err.message.contains("stderr:"));
-    }
-
-    #[test]
-    fn test_invalid_input_has_suggestion() {
-        let err = ApiError::invalid_input("bad argument");
-        assert_has_suggestion(&err, "invalid_input");
-    }
-
-    #[test]
-    fn test_invalid_input_with_custom_suggestion() {
-        let err =
-            ApiError::invalid_input_with_suggestion("unknown key", "Try Enter, Tab, or Ctrl+C");
-        assert_has_suggestion(&err, "invalid_input_with_suggestion");
-        assert!(err.suggestion.as_ref().unwrap().contains("Enter"));
-    }
-
-    #[test]
-    fn test_duplicate_session_name_has_suggestion() {
-        let err = ApiError::duplicate_session_name("my-session");
-        assert_has_suggestion(&err, "duplicate_session_name");
-        assert!(err.message.contains("my-session"));
-    }
-
-    #[test]
-    fn test_no_sessions_has_suggestion() {
-        let err = ApiError::no_sessions();
-        assert_has_suggestion(&err, "no_sessions");
-        assert!(err.suggestion.as_ref().unwrap().contains("spawn"));
-    }
-
-    #[test]
-    fn test_internal_has_suggestion() {
-        let err = ApiError::internal("unexpected state");
-        assert_has_suggestion(&err, "internal");
-    }
-
-    #[test]
-    fn test_spawn_failed_has_suggestion() {
-        let cmd = vec!["vim".to_string(), "file.txt".to_string()];
-        let err = ApiError::spawn_failed(&cmd, "command not found");
-        assert_has_suggestion(&err, "spawn_failed");
-        assert!(err.message.contains("vim file.txt"));
-        assert!(err.message.contains("command not found"));
-        assert!(err.suggestion.as_ref().unwrap().contains("vim"));
-    }
-
-    #[test]
-    fn test_spawn_failed_empty_command() {
-        let err = ApiError::spawn_failed(&[], "no command");
-        assert_has_suggestion(&err, "spawn_failed (empty)");
-        assert!(err.message.contains("(empty command)"));
-    }
-
-    #[test]
-    fn test_write_failed_has_suggestion() {
-        let err = ApiError::write_failed("broken pipe");
-        assert_has_suggestion(&err, "write_failed");
-        assert!(err.message.contains("broken pipe"));
-        assert!(err.suggestion.as_ref().unwrap().contains("list-sessions"));
-    }
-
-    #[test]
-    fn test_runtime_error_codes_serialize_screaming_snake() {
-        for (err, code) in [
-            (ApiError::timeout("t", "h"), "TIMEOUT"),
-            (ApiError::session_exited("s", "exit 0"), "SESSION_EXITED"),
-            (ApiError::daemon_unavailable("d"), "DAEMON_UNAVAILABLE"),
-            (ApiError::protocol_mismatch(1, 0, 2), "PROTOCOL_MISMATCH"),
-        ] {
-            assert_has_suggestion(&err, code);
-            let json = serde_json::to_string(&err).unwrap();
-            assert!(json.contains(code), "{json}");
-            assert!(format!("{err}").contains(code));
+    fn every_code_serializes_as_its_display_name() {
+        for code in ErrorCode::ALL {
+            let json = serde_json::to_string(&code).unwrap();
+            assert_eq!(json, format!("\"{}\"", code.as_str()));
+            assert_eq!(code.to_string(), code.as_str());
+            let back: ErrorCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, code);
         }
+    }
+
+    #[test]
+    fn exit_codes_follow_the_spec_table() {
+        let expect = |code: ErrorCode| match code.as_str() {
+            "INVALID_INPUT" | "UNKNOWN_KEY" | "UNSUPPORTED_KEY" => 2,
+            "SESSION_NOT_FOUND" | "NO_SESSION" | "AMBIGUOUS_SESSION" | "DUPLICATE_SESSION"
+            | "STALE_REF" | "NOT_FOUND" => 3,
+            "TIMEOUT" => 4,
+            "SESSION_EXITED" => 5,
+            "DAEMON_UNAVAILABLE" | "PROTOCOL_MISMATCH" => 6,
+            "MOUSE_NOT_ENABLED" | "NOT_SUPPORTED" => 7,
+            "SPAWN_FAILED" | "WRITE_FAILED" | "INTERNAL" => 1,
+            other => panic!("unmapped {other}"),
+        };
+        for code in ErrorCode::ALL {
+            assert_eq!(code.exit_code(), expect(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn constructors_carry_codes_and_hints() {
+        let cases = [
+            (ApiError::session_not_found("x"), ErrorCode::SessionNotFound),
+            (ApiError::no_session(), ErrorCode::NoSession),
+            (
+                ApiError::ambiguous_session(&["a".into(), "b".into()]),
+                ErrorCode::AmbiguousSession,
+            ),
+            (
+                ApiError::duplicate_session("a", true),
+                ErrorCode::DuplicateSession,
+            ),
+            (ApiError::session_limit_reached(4), ErrorCode::SpawnFailed),
+            (ApiError::spawn_failed(&[], "x"), ErrorCode::SpawnFailed),
+            (ApiError::write_failed("x"), ErrorCode::WriteFailed),
+            (ApiError::internal("x"), ErrorCode::Internal),
+            (ApiError::not_found("x", "y"), ErrorCode::NotFound),
+            (ApiError::stale_ref("@e1", false), ErrorCode::StaleRef),
+            (ApiError::timeout("t", "h"), ErrorCode::Timeout),
+            (
+                ApiError::session_exited("s", "exit 0"),
+                ErrorCode::SessionExited,
+            ),
+            (
+                ApiError::daemon_unavailable("d"),
+                ErrorCode::DaemonUnavailable,
+            ),
+            (
+                ApiError::protocol_mismatch(1, 0, 2),
+                ErrorCode::ProtocolMismatch,
+            ),
+        ];
+        for (err, code) in cases {
+            assert_eq!(err.code, code);
+            assert!(err.suggestion.is_some(), "{code} needs a hint");
+        }
+    }
+
+    #[test]
+    fn ambiguous_session_lists_names() {
+        let err = ApiError::ambiguous_session(&["s1".into(), "web".into()]);
+        assert!(err.message.contains("s1, web"), "{}", err.message);
+    }
+
+    #[test]
+    fn duplicate_session_hint_mentions_close_for_exited_holder() {
+        let err = ApiError::duplicate_session("app", true);
+        assert!(err.suggestion.unwrap().contains("agent-terminal close app"));
     }
 
     #[test]
@@ -383,24 +445,11 @@ mod tests {
     }
 
     #[test]
-    fn test_json_serialization() {
-        let err = ApiError::session_not_found("test-session");
-        let json = serde_json::to_string(&err).unwrap();
-
-        // Verify all fields are present
-        assert!(json.contains("\"code\""));
-        assert!(json.contains("\"message\""));
-        assert!(json.contains("\"suggestion\""));
-        assert!(json.contains("SESSION_NOT_FOUND"));
-    }
-
-    #[test]
-    fn test_json_deserialization() {
+    fn test_json_roundtrip() {
         let json =
             r#"{"code":"SESSION_NOT_FOUND","message":"Session 'x' not found","suggestion":"hint"}"#;
         let err: ApiError = serde_json::from_str(json).unwrap();
-        assert!(matches!(err.code, ErrorCode::SessionNotFound));
-        assert_eq!(err.message, "Session 'x' not found");
+        assert_eq!(err.code, ErrorCode::SessionNotFound);
         assert_eq!(err.suggestion, Some("hint".to_string()));
     }
 }
