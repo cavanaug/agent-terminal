@@ -153,6 +153,14 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
+fn completions_script_is_under_data_script_with_json() {
+    let sb = Sandbox::new();
+    let text = sb.ok(&["completions", "bash"]);
+    assert!(text.contains("agent-terminal"), "{text}");
+    assert_eq!(sb.data(&["completions", "bash"])["script"], text.as_str());
+}
+
+#[test]
 fn spawn_without_double_dash_errors_with_the_corrected_command() {
     let sb = Sandbox::new();
     let out = sb.run(&["spawn", "--name", "x", "bash", "-c", "echo hi"]);

@@ -40,10 +40,8 @@ pub fn execute(cli: &Cli, paths: &RuntimePaths, mode: OutputMode) -> Result<Succ
                 "agent-terminal",
                 &mut script,
             );
-            Ok(Success::with_stdout(
-                Value::Null,
-                String::from_utf8_lossy(&script),
-            ))
+            let script = String::from_utf8_lossy(&script).into_owned();
+            Ok(Success::with_stdout(json!({ "script": script }), script))
         }
         Commands::Skill(args) => skill::run(args),
         Commands::Daemon(_) | Commands::Batch(_) => {
