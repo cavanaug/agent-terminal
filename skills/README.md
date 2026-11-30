@@ -1,26 +1,33 @@
-# Skills Index
+# Skills index
+
+These skills are bundled in the binary — `agent-terminal skill --list` lists
+them and `agent-terminal skill NAME` prints one — and `install.sh` copies them
+to `~/.agents/skills/`.
 
 ## `agent-terminal`
 
-Use this for general terminal TUI automation.
+General terminal TUI automation. Choose it when the task is about:
 
-Choose it when the task is about:
+- driving any interactive terminal program (shells, REPLs, editors, curses UIs)
+- sending text and keys (`send` with vim notation, `type`, `press`)
+- waiting for the screen (`wait`, `--until`, `--until-change`, `--settle`)
+- reading the screen (`snapshot` text/JSON, `--rows`, `--elements`) and `diff`
+- scripting with exit codes and `batch`
 
-- driving any interactive terminal app
-- sending keys or typed text
-- waiting for screen updates
-- inspecting `rows[]`, `elements[]`, and `content_hash`
-- automating forms, menus, shells, REPLs, or curses-style tools
+Examples: `vim`, `nano`, `htop`, `lazygit`, `dialog`, database shells,
+package managers, AI TUIs.
 
-Examples:
+References:
 
-- `vim`, `nano`, `htop`, `lazygit`, `dialog`, database shells, package managers, REPLs
+- `agent-terminal/references/key-notation` — key names, modifiers, encodings
+- `agent-terminal/references/session-management` — sessions, instances, lifecycle
+- `agent-terminal/references/element-detection` — element heuristics
+
+Templates: `agent-terminal/templates/*.sh` (vim, dialog, multi-session, elements).
 
 ## `agent-terminal-nvim`
 
-Use this when the terminal automation is specifically about Neovim.
-
-Choose it when the task is about:
+Neovim-specific verification. Choose it when the task is about:
 
 - verifying plugin behavior in a real Neovim TUI
 - comparing `--clean` behavior against the user's normal config
@@ -28,7 +35,8 @@ Choose it when the task is about:
 - debugging rendering, conceal, extmarks, folds, or cursor-sensitive behavior
 - checking Normal/Insert mode fallbacks on screen
 
-## Rule Of Thumb
+## Rule of thumb
 
 - Start with `agent-terminal` for generic terminal mechanics.
-- Use `agent-terminal-nvim` when Neovim-specific startup, runtimepath, rendering, or verification details matter.
+- Add `agent-terminal-nvim` when Neovim startup, runtimepath, rendering, or
+  verification details matter.
