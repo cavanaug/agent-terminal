@@ -31,13 +31,12 @@ use agent_terminal_core::elements::Element;
 use agent_terminal_core::error::ApiError;
 use agent_terminal_core::format::{build_rows, segment_grid, RenderFeatures};
 use agent_terminal_core::protocol::{SessionInfo, SessionStatusKind};
-use agent_terminal_core::snapshot::{screen_hash_u64, CursorState, RowEntry};
+use agent_terminal_core::snapshot::{screen_hash_u64, CursorState, RowEntry, ScreenSnapshot};
 
 use crate::daemon::modes::TerminalModes;
 use crate::daemon::pty::{self, ExitInfo, SpawnedPty, TermSize};
 use crate::daemon::query::TerminalScanner;
 use crate::daemon::terminal::TerminalEmulator;
-use crate::daemon::workspace::ResolvedWorkspace;
 
 /// Exited sessions are removed automatically this long after their process
 /// exits (or earlier by an explicit kill/close).
@@ -65,14 +64,6 @@ const WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the exited-session reaper runs.
 const REAPER_INTERVAL: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SnapshotOptions {
-    pub with_elements: bool,
-    pub with_content_hash: bool,
-    pub with_rows: bool,
-    pub with_clusters: bool,
-}
 
 /// Unique identifier for a session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -162,35 +153,8 @@ pub struct SpawnOptions {
     pub cwd: Option<String>,
     /// Child environment as sent by the client (see [`child_env`]).
     pub env: Vec<(String, String)>,
-    pub workspace: ResolvedWorkspace,
     pub term: String,
     pub colorterm: Option<String>,
-}
-
-/// Snapshot data returned from [`Session::snapshot_data`].
-pub struct SnapshotData {
-    pub text: String,
-    pub cursor_pos: (u16, u16),
-    pub cursor_visible: bool,
-    pub size: TermSize,
-    /// TERM value for this session (e.g. "xterm-256color").
-    pub term: String,
-    /// Detected UI elements (computed on demand).
-    pub elements: Option<Vec<Element>>,
-    /// Hash of screen content for change detection.
-    /// Present when `with_content_hash=true`.
-    pub content_hash: Option<u64>,
-    /// Row-based output for `--format json` (present when render_features requested).
-    pub rows: Option<Vec<RowEntry>>,
-    /// Cluster-based segments for ANSI rendering (present when style/color requested).
-    pub clusters: Option<Vec<Cluster>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionMetadata {
-    pub id: SessionId,
-    pub name: Option<String>,
-    pub workspace: ResolvedWorkspace,
 }
 
 /// The single place the session screen hash is computed: core
@@ -334,14 +298,53 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     /// TERM value advertised to the child process (e.g. "xterm-256color").
     pub term: String,
-    /// Bound workspace for snapshot history and diff resolution.
-    pub workspace: ResolvedWorkspace,
     pid: Option<u32>,
     shared: Arc<Shared>,
     /// Serialises client input so a multi-key write is atomic.
     input: tokio::sync::Mutex<()>,
     writer_tx: std_mpsc::Sender<WriteJob>,
     master: Mutex<Box<dyn MasterPty + Send>>,
+    /// What the daemon last returned for this session (see [`Session::record_snapshot`]).
+    memory: Mutex<SnapshotMemory>,
+}
+
+/// Per-session memory of returned snapshots.
+#[derive(Default)]
+struct SnapshotMemory {
+    /// The last snapshot returned (any format), as structured rows: the
+    /// default `diff` baseline.
+    last: Option<ScreenSnapshot>,
+    /// The element table of the last `--elements` snapshot: what `@eN`
+    /// refs resolve against.
+    elements: Option<Vec<Element>>,
+}
+
+/// One consistent read of the screen, taken under a single lock.
+pub struct Frame {
+    /// Status read *before* the screen, so `exited` implies the frame is final.
+    pub status: SessionStatus,
+    pub size: TermSize,
+    pub cursor: CursorState,
+    /// Screen hash (16 hex chars).
+    pub hash: String,
+    /// Every row, full render (text + style + colour).
+    pub rows: Vec<RowEntry>,
+    /// Every row rendered with the requested features (when they differ
+    /// from the full render).
+    pub rows_masked: Option<Vec<RowEntry>>,
+    /// Segments for the ANSI renderer.
+    pub clusters: Option<Vec<Cluster>>,
+    /// Detected elements, with refs.
+    pub elements: Option<Vec<Element>>,
+}
+
+/// What [`Session::frame`] should compute besides rows, cursor and hash.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameOptions {
+    /// Features for [`Frame::rows_masked`].
+    pub features: Option<RenderFeatures>,
+    pub clusters: bool,
+    pub elements: bool,
 }
 
 impl Session {
@@ -403,12 +406,12 @@ impl Session {
             command: opts.command,
             created_at: Utc::now(),
             term: opts.term,
-            workspace: opts.workspace,
             pid,
             shared,
             input: tokio::sync::Mutex::new(()),
             writer_tx,
             master: Mutex::new(master),
+            memory: Mutex::new(SnapshotMemory::default()),
         }))
     }
 
@@ -536,7 +539,7 @@ impl Session {
         self.ensure_running()?;
         lock(&self.master)
             .resize(size.into())
-            .map_err(|e| ApiError::command_failed(format!("Failed to resize PTY: {}", e)))?;
+            .map_err(|e| ApiError::internal(format!("Failed to resize PTY: {}", e)))?;
         {
             let mut screen = lock(&self.shared.screen);
             screen.emulator.resize(size);
@@ -606,53 +609,81 @@ impl Session {
         }
     }
 
-    pub fn metadata(&self) -> SessionMetadata {
-        SessionMetadata {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            workspace: self.workspace.clone(),
-        }
-    }
-
-    /// Read the current screen.
-    pub fn snapshot_data(
-        &self,
-        options: SnapshotOptions,
-        features: RenderFeatures,
-    ) -> SnapshotData {
+    /// Read the screen once, consistently (see [`Frame`]).
+    pub fn frame(&self, options: FrameOptions) -> Frame {
+        let status = self.status();
         let screen = lock(&self.shared.screen);
         let terminal = &screen.emulator;
-        let text = terminal.get_text();
-        let cursor_pos = terminal.cursor_position();
-        let cursor_visible = terminal.cursor_visible();
-
-        let elements = options.with_elements.then(|| {
-            let ctx = ClassifyContext::new().with_cursor(cursor_pos.0, cursor_pos.1);
-            detect(terminal, &ctx)
-        });
-        let content_hash = options
-            .with_content_hash
-            .then(|| screen_hash_u64_of(terminal));
-        let rows = options.with_rows.then(|| build_rows(terminal, features));
-        let clusters = options.with_clusters.then(|| segment_grid(terminal));
-
-        SnapshotData {
-            text,
-            cursor_pos,
-            cursor_visible,
+        let (row, col) = terminal.cursor_position();
+        let cursor = CursorState {
+            row,
+            col,
+            visible: terminal.cursor_visible(),
+        };
+        let rows_masked = options
+            .features
+            .filter(|f| *f != RenderFeatures::full())
+            .map(|f| build_rows(terminal, f));
+        Frame {
+            status,
             size: screen.size,
-            term: self.term.clone(),
-            elements,
-            content_hash,
-            rows,
-            clusters,
+            cursor,
+            hash: format!("{:016x}", screen_hash_u64(terminal, cursor)),
+            rows: build_rows(terminal, RenderFeatures::full()),
+            rows_masked,
+            clusters: options.clusters.then(|| segment_grid(terminal)),
+            elements: options.elements.then(|| {
+                let ctx = ClassifyContext::new().with_cursor(row, col);
+                detect(terminal, &ctx)
+            }),
         }
+    }
+}
+
+/// Snapshot memory: the last returned snapshot (diff baseline) and the last
+/// `--elements` table (`click @eN`).
+impl Session {
+    /// Remember `snapshot` as the last one returned to a client, returning
+    /// the previous one. If it carries elements, its element table replaces
+    /// the stored one (see [`Session::last_elements`]).
+    pub fn record_snapshot(&self, snapshot: ScreenSnapshot) -> Option<ScreenSnapshot> {
+        let mut memory = lock(&self.memory);
+        if let Some(elements) = &snapshot.elements {
+            memory.elements = Some(elements.clone());
+        }
+        memory.last.replace(snapshot)
+    }
+
+    /// The last snapshot returned for this session (the default `diff`
+    /// baseline), if any.
+    #[allow(dead_code)] // TODO(WP-E): used by observe flags / click
+    pub fn last_snapshot(&self) -> Option<ScreenSnapshot> {
+        lock(&self.memory).last.clone()
+    }
+
+    /// The element table of the last `snapshot --elements`, if any.
+    #[allow(dead_code)] // TODO(WP-E): `click @eN`
+    pub fn last_elements(&self) -> Option<Vec<Element>> {
+        lock(&self.memory).elements.clone()
+    }
+
+    /// Resolve an element ref (`e3` or `@e3`) against [`Session::last_elements`].
+    /// Fails with `STALE_REF` if there is no table or the ref is unknown.
+    #[allow(dead_code)] // TODO(WP-E): `click @eN`
+    pub fn resolve_element_ref(&self, reference: &str) -> Result<Element, ApiError> {
+        let wanted = reference.trim_start_matches('@');
+        let memory = lock(&self.memory);
+        memory
+            .elements
+            .as_ref()
+            .and_then(|table| table.iter().find(|e| e.ref_id == wanted).cloned())
+            .ok_or_else(|| ApiError::stale_ref(reference, memory.elements.is_some()))
     }
 }
 
 /// Observation API for the CLI layer (act-and-observe, `wait`, `ls`).
 impl Session {
-    #[allow(dead_code)] // TODO(WP-D/E): used by CLI layer
+    #[allow(dead_code)] // TODO(WP-E): used by CLI layer
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -839,9 +870,58 @@ fn waiter_loop(mut child: Box<dyn Child + Send + Sync>, pid: Option<u32>, shared
     shared.mark_exited(exit);
 }
 
+/// Name given to a session spawned without `--name` while it is free.
+pub const DEFAULT_SESSION_NAME: &str = "default";
+
+/// Maximum length of a session name.
+const MAX_SESSION_NAME_LEN: usize = 64;
+
+/// Session names: `[A-Za-z0-9_-]{1,64}`, not starting with `-`.
+pub fn validate_session_name(name: &str) -> Result<(), ApiError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_SESSION_NAME_LEN
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_input_with_suggestion(
+            format!("Invalid session name '{name}'"),
+            "Use 1-64 characters from A-Z a-z 0-9 _ - (not starting with '-')",
+        ))
+    }
+}
+
+/// `default` if free, else the first free `sN` (N = 1, 2, …).
+fn default_session_name(taken: impl Fn(&str) -> bool) -> String {
+    if !taken(DEFAULT_SESSION_NAME) {
+        return DEFAULT_SESSION_NAME.to_string();
+    }
+    (1..)
+        .map(|n| format!("s{n}"))
+        .find(|name| !taken(name))
+        .expect("an unbounded range always has a free name")
+}
+
+/// Releases a name claimed by [`SessionManager::reserve_name`].
+struct Reservation<'a> {
+    manager: &'a SessionManager,
+    name: String,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        lock(&self.manager.reserved).remove(&self.name);
+    }
+}
+
 /// Owns all sessions.
 pub struct SessionManager {
     sessions: RwLock<HashMap<SessionId, Arc<Session>>>,
+    /// Names claimed by spawns in progress.
+    reserved: Mutex<std::collections::HashSet<String>>,
     /// Global snapshot counter for unique snapshot IDs.
     snapshot_counter: AtomicU64,
     exited_ttl: Duration,
@@ -857,6 +937,7 @@ impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            reserved: Mutex::new(std::collections::HashSet::new()),
             snapshot_counter: AtomicU64::new(1),
             exited_ttl: EXITED_SESSION_TTL,
         }
@@ -891,13 +972,20 @@ impl SessionManager {
     }
 
     /// Spawn a new session. Fails if the session limit is reached, the name
-    /// is taken (by a running or exited session), or the spawn fails.
+    /// is invalid or taken (by a running or exited session), or the spawn
+    /// fails. Without a name the session is called `default` if that is
+    /// free, else the first free of `s1`, `s2`, …
     pub async fn create_session(&self, opts: SpawnOptions) -> Result<SessionId, ApiError> {
         let mut opts = opts;
-        let name = opts.name.take().unwrap_or_else(|| "default".to_string());
-        opts.name = Some(name.clone());
-
-        self.check_can_insert(&name)?;
+        if let Some(name) = &opts.name {
+            validate_session_name(name)?;
+        }
+        let name = self.reserve_name(opts.name.take())?;
+        let _reservation = Reservation {
+            manager: self,
+            name: name.clone(),
+        };
+        opts.name = Some(name);
 
         let id = SessionId::new();
         let spawn_id = id.clone();
@@ -905,38 +993,40 @@ impl SessionManager {
             .await
             .map_err(|e| ApiError::internal(format!("spawn task failed: {e}")))??;
 
-        let rejected = {
-            let mut map = self.write_map();
-            match Self::insert_error(&map, &name) {
-                Some(err) => Some(err),
-                None => {
-                    map.insert(id.clone(), session.clone());
-                    None
-                }
-            }
-        };
-        if let Some(err) = rejected {
-            session.terminate().await;
-            return Err(err);
-        }
+        self.write_map().insert(id.clone(), session);
         Ok(id)
     }
 
-    fn check_can_insert(&self, name: &str) -> Result<(), ApiError> {
-        match Self::insert_error(&self.read_map(), name) {
-            Some(err) => Err(err),
-            None => Ok(()),
+    /// Check the session limit and claim a name (the requested one, or the
+    /// next default name) until the spawn completes.
+    fn reserve_name(&self, requested: Option<String>) -> Result<String, ApiError> {
+        let map = self.read_map();
+        let mut reserved = lock(&self.reserved);
+        if map.len() + reserved.len() >= MAX_SESSIONS {
+            return Err(ApiError::session_limit_reached(MAX_SESSIONS));
         }
-    }
-
-    fn insert_error(map: &HashMap<SessionId, Arc<Session>>, name: &str) -> Option<ApiError> {
-        if map.len() >= MAX_SESSIONS {
-            return Some(ApiError::session_limit_reached(MAX_SESSIONS));
-        }
-        if map.values().any(|s| s.name.as_deref() == Some(name)) {
-            return Some(ApiError::duplicate_session_name(name));
-        }
-        None
+        let holder = |name: &str| map.values().find(|s| s.name.as_deref() == Some(name));
+        let taken = |name: &str| holder(name).is_some() || reserved.contains(name);
+        let name = match requested {
+            Some(name) => {
+                if map.contains_key(&SessionId::from(name.as_str())) {
+                    return Err(ApiError::invalid_input_with_suggestion(
+                        format!("Session name '{name}' is the id of another session"),
+                        "Choose a different --name",
+                    ));
+                }
+                if let Some(existing) = holder(&name) {
+                    return Err(ApiError::duplicate_session(&name, !existing.is_running()));
+                }
+                if reserved.contains(&name) {
+                    return Err(ApiError::duplicate_session(&name, false));
+                }
+                name
+            }
+            None => default_session_name(taken),
+        };
+        reserved.insert(name.clone());
+        Ok(name)
     }
 
     /// Look up a session by id.
@@ -947,28 +1037,42 @@ impl SessionManager {
             .ok_or_else(|| ApiError::session_not_found(&id.0))
     }
 
-    /// Resolve a session by id or name; `None` means the `default` session.
+    /// Resolve a session by id or name.
+    ///
+    /// Without an identifier: the session named `default` if it exists, else
+    /// the only session if exactly one exists, else `NO_SESSION` (none) or
+    /// `AMBIGUOUS_SESSION` (several).
     pub fn resolve(&self, identifier: Option<&str>) -> Result<Arc<Session>, ApiError> {
         let map = self.read_map();
-        let wanted = identifier.unwrap_or("default");
-        if identifier.is_some() {
-            if let Some(s) = map.get(&SessionId::from(wanted)) {
-                return Ok(s.clone());
+        let by_name = |name: &str| map.values().find(|s| s.name.as_deref() == Some(name));
+        match identifier {
+            Some(wanted) => map
+                .get(&SessionId::from(wanted))
+                .or_else(|| by_name(wanted))
+                .cloned()
+                .ok_or_else(|| ApiError::session_not_found(wanted)),
+            None => {
+                if let Some(session) = by_name(DEFAULT_SESSION_NAME) {
+                    return Ok(session.clone());
+                }
+                let mut all = map.values();
+                match (all.next(), all.next()) {
+                    (None, _) => Err(ApiError::no_session()),
+                    (Some(only), None) => Ok(only.clone()),
+                    _ => {
+                        let mut names: Vec<String> =
+                            map.values().map(|s| s.display_name().to_string()).collect();
+                        names.sort();
+                        Err(ApiError::ambiguous_session(&names))
+                    }
+                }
             }
         }
-        map.values()
-            .find(|s| s.name.as_deref() == Some(wanted))
-            .cloned()
-            .ok_or_else(|| ApiError::session_not_found(wanted))
     }
 
     /// Resolve to a session id (see [`SessionManager::resolve`]).
     pub fn resolve_id(&self, identifier: Option<&str>) -> Result<SessionId, ApiError> {
         self.resolve(identifier).map(|s| s.id.clone())
-    }
-
-    pub fn session_metadata(&self, id: &SessionId) -> Result<SessionMetadata, ApiError> {
-        self.get(id).map(|s| s.metadata())
     }
 
     /// Kill (if running) and remove a session.
@@ -1019,15 +1123,6 @@ impl SessionManager {
             .values()
             .find(|s| s.name.as_deref() == Some(name))
             .map(|s| s.id.clone())
-    }
-
-    pub fn get_snapshot_data_with_options(
-        &self,
-        id: &SessionId,
-        options: SnapshotOptions,
-        features: RenderFeatures,
-    ) -> Result<SnapshotData, ApiError> {
-        Ok(self.get(id)?.snapshot_data(options, features))
     }
 
     /// Write input to a running session (see [`Session::write_input`]).
@@ -1103,14 +1198,6 @@ mod tests {
     use super::*;
     use agent_terminal_core::error::ErrorCode;
 
-    fn test_workspace() -> ResolvedWorkspace {
-        let dir = tempfile::tempdir().expect("tempdir").keep();
-        ResolvedWorkspace {
-            root: dir.clone(),
-            anchor: dir,
-        }
-    }
-
     fn opts(command: &[&str], name: Option<&str>) -> SpawnOptions {
         SpawnOptions {
             command: command.iter().map(|s| s.to_string()).collect(),
@@ -1118,7 +1205,6 @@ mod tests {
             size: TermSize::default(),
             cwd: None,
             env: vec![],
-            workspace: test_workspace(),
             term: "xterm-256color".into(),
             colorterm: None,
         }
@@ -1600,22 +1686,77 @@ mod tests {
     #[tokio::test]
     async fn resolve_by_id_name_and_default() {
         let manager = SessionManager::new();
+        let err = manager.resolve_id(None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoSession);
+
         let id = manager
-            .create_session(opts(&["echo"], Some("my-session")))
+            .create_session(opts(&["cat"], Some("my-session")))
             .await
             .unwrap();
         assert_eq!(manager.resolve_id(Some(&id.0)).unwrap(), id);
         assert_eq!(manager.resolve_id(Some("my-session")).unwrap(), id);
-        let err = manager.resolve_id(None).unwrap_err();
-        assert_eq!(err.code, ErrorCode::SessionNotFound);
-        assert!(err.suggestion.is_some());
+        assert_eq!(
+            manager.resolve_id(Some("nope")).unwrap_err().code,
+            ErrorCode::SessionNotFound
+        );
+        // Exactly one session: it is the implicit target.
+        assert_eq!(manager.resolve_id(None).unwrap(), id);
 
-        let default = manager.create_session(opts(&["echo"], None)).await.unwrap();
+        let other = manager
+            .create_session(opts(&["cat"], Some("other")))
+            .await
+            .unwrap();
+        let err = manager.resolve_id(None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AmbiguousSession);
+        assert!(err.message.contains("my-session, other"), "{}", err.message);
+        let _ = other;
+
+        // A session named `default` wins.
+        let default = manager.create_session(opts(&["cat"], None)).await.unwrap();
         assert_eq!(manager.resolve_id(None).unwrap(), default);
+        manager.kill_all().await;
     }
 
     #[tokio::test]
-    async fn duplicate_names_are_rejected_even_when_exited() {
+    async fn default_names_are_default_then_s1_s2_and_reused_after_close() {
+        let manager = SessionManager::new();
+        let mut names = Vec::new();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
+            names.push(manager.get(&id).unwrap().display_name().to_string());
+            ids.push(id);
+        }
+        assert_eq!(names, ["default", "s1", "s2"]);
+        manager.kill_session(&ids[1]).await.unwrap();
+        let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
+        assert_eq!(manager.get(&id).unwrap().display_name(), "s1");
+        manager.kill_all().await;
+    }
+
+    #[test]
+    fn default_session_name_skips_taken_names() {
+        assert_eq!(default_session_name(|_| false), "default");
+        assert_eq!(default_session_name(|n| n == "default"), "s1");
+        assert_eq!(
+            default_session_name(|n| ["default", "s1", "s2"].contains(&n)),
+            "s3"
+        );
+    }
+
+    #[test]
+    fn session_name_validation() {
+        for ok in ["a", "default", "my_app-2", &"x".repeat(64)] {
+            assert!(validate_session_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "a b", "a/b", "é", &"x".repeat(65)] {
+            let err = validate_session_name(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_are_rejected_even_when_exited_until_closed() {
         let manager = SessionManager::new();
         let id = manager
             .create_session(opts(&["true"], Some("unique-name")))
@@ -1631,35 +1772,95 @@ mod tests {
             .create_session(opts(&["echo"], Some("unique-name")))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(err.code, ErrorCode::DuplicateSession);
+        assert!(err.suggestion.unwrap().contains("close unique-name"));
+
+        manager.kill_session(&id).await.unwrap();
+        manager
+            .create_session(opts(&["true"], Some("unique-name")))
+            .await
+            .expect("name is free after close");
     }
 
     #[tokio::test]
-    async fn get_snapshot_data_includes_requested_parts() {
+    async fn record_snapshot_keeps_last_and_element_table() {
+        let manager = SessionManager::new();
+        let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
+        let session = manager.get(&id).unwrap();
+        assert!(session.last_snapshot().is_none());
+        assert_eq!(
+            session.resolve_element_ref("@e1").unwrap_err().code,
+            ErrorCode::StaleRef
+        );
+
+        let frame = session.frame(FrameOptions::default());
+        let snap = |n: u64, elements: Option<Vec<Element>>| ScreenSnapshot {
+            schema: 1,
+            session: "default".into(),
+            snapshot_id: n,
+            size: agent_terminal_core::snapshot::TerminalSize {
+                cols: frame.size.cols,
+                rows: frame.size.rows,
+            },
+            term: "xterm".into(),
+            status: "running".into(),
+            exit_code: None,
+            signal: None,
+            cursor: frame.cursor,
+            hash: frame.hash.clone(),
+            rows: vec![],
+            elements,
+        };
+        let mut button = Element::new(
+            agent_terminal_core::elements::ElementKind::Button,
+            1,
+            2,
+            4,
+            "[OK]".into(),
+            0.8,
+        );
+        button.ref_id = "e1".into();
+
+        assert!(session
+            .record_snapshot(snap(1, Some(vec![button])))
+            .is_none());
+        let previous = session.record_snapshot(snap(2, None)).expect("previous");
+        assert_eq!(previous.snapshot_id, 1);
+        assert_eq!(session.last_snapshot().unwrap().snapshot_id, 2);
+        // A snapshot without elements keeps the last element table.
+        assert_eq!(session.resolve_element_ref("@e1").unwrap().text, "[OK]");
+        assert_eq!(session.resolve_element_ref("e1").unwrap().col, 2);
+        assert_eq!(
+            session.resolve_element_ref("@e9").unwrap_err().code,
+            ErrorCode::StaleRef
+        );
+        manager.kill_all().await;
+    }
+
+    #[tokio::test]
+    async fn frame_reports_rows_hash_and_optional_parts() {
         let manager = SessionManager::new();
         let id = manager
             .create_session(opts(
-                &["sh", "-c", "printf '\\033[31;1mRED\\033[0m\\n'; sleep 1"],
+                &["sh", "-c", "printf '\\033[1mBOLD\\033[0m [OK]\\n'; sleep 5"],
                 None,
             ))
             .await
             .unwrap();
-        assert!(wait_text(&manager.get(&id).unwrap(), "RED").await);
-        let snapshot = manager
-            .get_snapshot_data_with_options(
-                &id,
-                SnapshotOptions {
-                    with_elements: false,
-                    with_content_hash: true,
-                    with_rows: true,
-                    with_clusters: true,
-                },
-                RenderFeatures::full(),
-            )
-            .unwrap();
-        assert!(snapshot.rows.is_some());
-        assert!(snapshot.clusters.is_some());
-        assert!(snapshot.content_hash.is_some());
+        let session = manager.get(&id).unwrap();
+        assert!(wait_text(&session, "BOLD").await);
+        let frame = session.frame(FrameOptions {
+            features: Some(RenderFeatures::text_only()),
+            clusters: true,
+            elements: true,
+        });
+        assert_eq!(frame.hash, session.current_hash());
+        assert_eq!(frame.rows.len(), 24);
+        assert!(!frame.rows[0].spans.is_empty(), "full render keeps spans");
+        assert!(frame.rows_masked.unwrap()[0].spans.is_empty());
+        assert!(frame.clusters.is_some());
+        assert_eq!(frame.elements.unwrap()[0].ref_id, "e1");
+        assert!(frame.status.is_running());
         manager.kill_all().await;
     }
 }

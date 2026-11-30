@@ -271,11 +271,7 @@ where
         cols: u16,
         rows: u16,
     ) -> Result<(), ApiError> {
-        if cols == 0 || rows == 0 {
-            return Err(ApiError::invalid_input(
-                "Terminal dimensions must be greater than 0",
-            ));
-        }
+        crate::daemon::server::validate_term_size(TermSize { cols, rows })?;
         let session_id = self.sessions.resolve_session(session).await?;
         self.sessions.resize_session(&session_id, cols, rows).await
     }

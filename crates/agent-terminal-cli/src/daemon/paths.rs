@@ -199,10 +199,6 @@ impl RuntimePaths {
     }
 }
 
-pub fn history_root(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".agent-terminal").join("snapshots")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

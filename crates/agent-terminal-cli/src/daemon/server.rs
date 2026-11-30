@@ -1,17 +1,16 @@
 //! Unix socket server for the daemon process.
 
 use std::fs::File;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
+#[cfg(test)]
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
-use agent_terminal_core::format::{render_ansi, RenderFeatures, RenderOptions, SnapshotHeader};
-use agent_terminal_core::protocol::{
-    Command, Request, Response, ResponseData, SnapshotFormat, PROTOCOL_VERSION,
-};
+use agent_terminal_core::protocol::{Command, Request, Response, ResponseData, PROTOCOL_VERSION};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -23,12 +22,8 @@ use crate::daemon::input::InputService;
 use crate::daemon::paths::RuntimePaths;
 use crate::daemon::pty::TermSize;
 use crate::daemon::session::{SessionManager, SpawnOptions};
-use crate::daemon::snapshot::{
-    CaptureSnapshotRequest, LiveSnapshotDiffRequest, SavedSnapshotDiffRequest, SnapshotDiffOutcome,
-    SnapshotService,
-};
+use crate::daemon::snapshot::{self as snapshots, SnapshotRequest};
 use crate::daemon::wait::WaitService;
-use crate::daemon::workspace::{detect_git_root, resolve_workspace};
 
 /// Maximum number of concurrent client connections to prevent resource exhaustion.
 const MAX_CONNECTIONS: usize = 100;
@@ -477,7 +472,6 @@ async fn handle_request(
             session_name,
             cwd,
             env,
-            workspace,
             term,
             colorterm,
             cols,
@@ -491,7 +485,6 @@ async fn handle_request(
                     session_name,
                     cwd,
                     env,
-                    workspace,
                     term,
                     colorterm,
                     cols,
@@ -503,51 +496,33 @@ async fn handle_request(
 
         Command::Snapshot {
             session,
-            workspace,
             format,
-            await_change,
-            settle_ms,
-            timeout_ms,
             render_features,
-        } => {
-            handle_snapshot(
-                &request.id,
-                &sessions,
-                SnapshotRequest {
-                    session,
-                    workspace,
-                    format,
-                    await_change,
-                    settle_ms,
-                    timeout_ms,
-                    render_features,
-                },
-            )
-            .await
-        }
-
-        Command::DiffSnapshot {
+            elements,
+            rows,
+            line_numbers,
+            header,
+            full,
+        } => handle_snapshot(
+            &request.id,
+            &sessions,
             session,
-            workspace,
-            baseline,
-            before,
-            after,
-        } => {
-            handle_diff_snapshot(
-                &request.id,
-                &sessions,
-                session,
-                workspace,
-                baseline,
-                before,
-                after,
-            )
-            .await
-        }
+            SnapshotRequest {
+                format,
+                features: render_features,
+                elements,
+                rows,
+                line_numbers,
+                header,
+                full,
+            },
+        ),
+
+        Command::Diff { session } => handle_diff(&request.id, &sessions, session),
 
         Command::ListSessions => handle_list_sessions(&request.id, &sessions),
 
-        Command::Kill { session } => handle_kill(&request.id, &sessions, session).await,
+        Command::Close { session } => handle_close(&request.id, &sessions, session).await,
 
         Command::Type { text, session } => handle_type(&request.id, &sessions, text, session).await,
 
@@ -589,12 +564,14 @@ struct SpawnRequest {
     session_name: Option<String>,
     cwd: Option<String>,
     env: Vec<(String, String)>,
-    workspace: Option<String>,
     term: String,
     colorterm: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
+
+/// Largest accepted terminal dimension.
+const MAX_TERM_DIM: u16 = 500;
 
 /// Handle spawn command.
 async fn handle_spawn(
@@ -607,7 +584,6 @@ async fn handle_spawn(
         session_name,
         cwd,
         env,
-        workspace,
         term,
         colorterm,
         cols,
@@ -619,43 +595,40 @@ async fn handle_spawn(
             request_id,
             ApiError::invalid_input_with_suggestion(
                 "No command specified",
-                "Provide a command to run, e.g., 'agent-terminal spawn bash' or 'agent-terminal spawn vim file.txt'",
+                "Provide a command after '--', e.g. 'agent-terminal spawn -- bash'",
             ),
         );
     }
 
-    let anchor = match validate_spawn_cwd(cwd.as_deref()) {
-        Ok(dir) => dir,
+    if let Err(error) = validate_spawn_cwd(cwd.as_deref()) {
+        return Response::error(request_id, error);
+    }
+
+    let size = match build_spawn_term_size(cols, rows) {
+        Ok(size) => size,
         Err(error) => return Response::error(request_id, error),
     };
 
-    let size = build_spawn_term_size(cols, rows).unwrap_or_default();
-    let resolved_workspace =
-        match resolve_workspace(workspace.map(PathBuf::from), anchor, detect_git_root) {
-            Ok(workspace) => workspace,
-            Err(error) => return Response::error(request_id, error),
-        };
-
-    match sessions
+    let created = sessions
         .create_session(SpawnOptions {
             command,
             name: session_name,
             size,
             cwd,
             env,
-            workspace: resolved_workspace,
             term,
             colorterm,
         })
         .await
-    {
-        Ok(id) => {
-            info!("Created session: {}", id);
+        .and_then(|id| Ok((sessions.get(&id)?, id)));
+    match created {
+        Ok((session, id)) => {
+            info!("Created session: {} ({})", id, session.display_name());
             Response::success(
                 request_id,
                 ResponseData::SessionCreated {
                     session_id: id.to_string(),
-                    message: "Session created successfully".to_string(),
+                    name: session.display_name().to_string(),
                 },
             )
         }
@@ -696,154 +669,54 @@ fn validate_spawn_cwd(cwd: Option<&str>) -> Result<PathBuf, ApiError> {
     Ok(path.to_path_buf())
 }
 
-fn build_spawn_term_size(cols: Option<u16>, rows: Option<u16>) -> Option<TermSize> {
-    match (cols, rows) {
-        (Some(c), Some(r)) => Some(TermSize { cols: c, rows: r }),
-        (Some(c), None) => Some(TermSize { cols: c, rows: 24 }),
-        (None, Some(r)) => Some(TermSize { cols: 80, rows: r }),
-        (None, None) => None,
-    }
+/// Terminal size for a spawn: defaults 80x24, each dimension 1..=500.
+fn build_spawn_term_size(cols: Option<u16>, rows: Option<u16>) -> Result<TermSize, ApiError> {
+    let size = TermSize {
+        cols: cols.unwrap_or(80),
+        rows: rows.unwrap_or(24),
+    };
+    validate_term_size(size)?;
+    Ok(size)
 }
 
-struct SnapshotRequest {
-    session: Option<String>,
-    workspace: Option<String>,
-    format: Option<SnapshotFormat>,
-    await_change: Option<u64>,
-    settle_ms: u64,
-    timeout_ms: u64,
-    render_features: RenderFeatures,
+/// Each dimension must be 1..=500.
+pub fn validate_term_size(size: TermSize) -> Result<(), ApiError> {
+    for (value, what) in [(size.cols, "columns"), (size.rows, "rows")] {
+        if value == 0 || value > MAX_TERM_DIM {
+            return Err(ApiError::invalid_input_with_suggestion(
+                format!("Invalid terminal {what}: {value}"),
+                format!("Terminal {what} must be between 1 and {MAX_TERM_DIM}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Handle snapshot command.
-///
-/// Supports optional wait-for-change semantics:
-/// - `await_change`: Block until content_hash differs from this value
-/// - `settle_ms`: After change detected, wait for screen to be stable this long
-/// - `timeout_ms`: Maximum time to wait for change/settle
-async fn handle_snapshot(
-    request_id: &str,
-    sessions: &SessionManager,
-    request: SnapshotRequest,
-) -> Response {
-    let SnapshotRequest {
-        session,
-        workspace,
-        format,
-        await_change,
-        settle_ms,
-        timeout_ms,
-        render_features,
-    } = request;
-
-    let format = format.unwrap_or(SnapshotFormat::Ansi);
-    let service = SnapshotService::new(sessions);
-    let captured = match service
-        .capture(CaptureSnapshotRequest {
-            session,
-            workspace: workspace.map(PathBuf::from),
-            format,
-            render_features,
-            await_change,
-            settle_ms,
-            timeout_ms,
-        })
-        .await
-    {
-        Ok(captured) => captured,
-        Err(e) => return Response::error(request_id, e),
-    };
-
-    match format {
-        SnapshotFormat::Ansi => {
-            let state = &captured.screen_state;
-            // content_hash is the session's screen_hash (see session::screen_hash).
-            let header = SnapshotHeader {
-                session: captured
-                    .metadata
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| captured.metadata.id.to_string()),
-                size: state.size,
-                cursor: state.cursor,
-                hash: format!("{:016x}", state.content_hash.unwrap_or_default()),
-                status: captured.status.label(),
-            };
-            let output = render_ansi(
-                captured.render_data.clusters.as_deref().unwrap_or_default(),
-                state.size.rows,
-                Some(&header),
-                RenderOptions::default(),
-                render_features,
-            );
-            Response::success(
-                request_id,
-                ResponseData::Snapshot {
-                    format: SnapshotFormat::Ansi,
-                    content: output,
-                },
-            )
-        }
-        SnapshotFormat::Json => {
-            Response::success(request_id, ResponseData::ScreenState(captured.screen_state))
-        }
-    }
-}
-
-async fn handle_diff_snapshot(
+fn handle_snapshot(
     request_id: &str,
     sessions: &SessionManager,
     session: Option<String>,
-    workspace: Option<String>,
-    baseline: Option<String>,
-    before: Option<String>,
-    after: Option<String>,
+    request: SnapshotRequest,
 ) -> Response {
-    if (before.is_some() && after.is_none()) || (before.is_none() && after.is_some()) {
-        return Response::error(
-            request_id,
-            ApiError::invalid_input_with_suggestion(
-                "--before and --after must be provided together",
-                "Provide both --before <file> and --after <file>, or omit both to diff against a live session",
-            ),
-        );
-    }
-    if baseline.is_some() && (before.is_some() || after.is_some()) {
-        return Response::error(
-            request_id,
-            ApiError::invalid_input_with_suggestion(
-                "--baseline cannot be combined with --before/--after",
-                "Use --baseline <file> for current-vs-file diff, or --before <file> --after <file> for file-to-file diff",
-            ),
-        );
-    }
-
-    let service = SnapshotService::new(sessions);
-    if let (Some(before), Some(after)) = (before, after) {
-        return match service.diff_saved_files(SavedSnapshotDiffRequest {
-            before: PathBuf::from(before),
-            after: PathBuf::from(after),
-        }) {
-            Ok(diff) => Response::success(request_id, ResponseData::SnapshotDiff(diff)),
-            Err(error) => Response::error(request_id, error),
-        };
-    }
-
-    match service
-        .diff_live(LiveSnapshotDiffRequest {
-            session,
-            workspace: workspace.map(PathBuf::from),
-            baseline: baseline.map(PathBuf::from),
-        })
-        .await
-    {
-        Ok(SnapshotDiffOutcome::Diff(diff)) => {
-            Response::success(request_id, ResponseData::SnapshotDiff(diff))
+    match sessions.resolve(session.as_deref()) {
+        Ok(session) => {
+            let reply = snapshots::capture(&session, request, sessions.next_snapshot_id());
+            Response::success(request_id, ResponseData::Snapshot(reply))
         }
-        Ok(SnapshotDiffOutcome::NoBaseline(result)) => {
-            Response::success(request_id, ResponseData::NoBaseline(result))
+        Err(e) => Response::error(request_id, e),
+    }
+}
+
+/// Handle diff command: return the previous baseline and the current screen.
+fn handle_diff(request_id: &str, sessions: &SessionManager, session: Option<String>) -> Response {
+    match sessions.resolve(session.as_deref()) {
+        Ok(session) => {
+            let (before, after) =
+                snapshots::capture_for_diff(&session, sessions.next_snapshot_id());
+            Response::success(request_id, ResponseData::DiffBase { before, after })
         }
-        Err(error) => Response::error(request_id, error),
+        Err(e) => Response::error(request_id, e),
     }
 }
 
@@ -858,8 +731,8 @@ fn handle_list_sessions(request_id: &str, sessions: &SessionManager) -> Response
     )
 }
 
-/// Handle kill command.
-async fn handle_kill(
+/// Handle close command: kill the session if running, then remove it.
+async fn handle_close(
     request_id: &str,
     sessions: &SessionManager,
     session: Option<String>,
@@ -872,11 +745,11 @@ async fn handle_kill(
 
     match sessions.kill_session(&session_id).await {
         Ok(()) => {
-            info!("Killed session: {}", session_id);
+            info!("Closed session: {}", session_id);
             Response::success(
                 request_id,
                 ResponseData::Ok {
-                    message: format!("Session {} killed", session_id),
+                    message: format!("Session {} closed", session_id),
                 },
             )
         }

@@ -16,12 +16,9 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use agent_terminal_core::error::ApiError;
-use agent_terminal_core::format::RenderFeatures;
 use tokio::sync::watch;
 
-use crate::daemon::session::{
-    next_change, SessionId, SessionManager, SessionStatus, SnapshotData, SnapshotOptions,
-};
+use crate::daemon::session::{next_change, SessionId, SessionManager, SessionStatus};
 
 /// Default wait timeout when the caller doesn't specify one.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -38,12 +35,11 @@ pub trait WaitFrameSource: Send + Sync {
         requested: Option<&str>,
     ) -> impl Future<Output = Result<SessionId, ApiError>> + Send;
 
-    fn get_snapshot_data_with_options(
+    /// The current screen as text.
+    fn screen_text(
         &self,
         session_id: &SessionId,
-        options: SnapshotOptions,
-        render_features: RenderFeatures,
-    ) -> impl Future<Output = Result<SnapshotData, ApiError>> + Send;
+    ) -> impl Future<Output = Result<String, ApiError>> + Send;
 
     /// Change-generation receiver for the session.
     fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError>;
@@ -57,13 +53,8 @@ impl WaitFrameSource for SessionManager {
         self.resolve_id(requested)
     }
 
-    async fn get_snapshot_data_with_options(
-        &self,
-        session_id: &SessionId,
-        options: SnapshotOptions,
-        render_features: RenderFeatures,
-    ) -> Result<SnapshotData, ApiError> {
-        SessionManager::get_snapshot_data_with_options(self, session_id, options, render_features)
+    async fn screen_text(&self, session_id: &SessionId) -> Result<String, ApiError> {
+        Ok(self.get(session_id)?.with_screen(|t| t.get_text()))
     }
 
     fn subscribe(&self, session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {
@@ -161,8 +152,6 @@ where
         let session_id = self.sessions.resolve_session(session).await?;
         let mut changes = self.sessions.subscribe(&session_id)?;
 
-        // wait-for only needs screen text; skip elements/clusters/hash.
-        let options = SnapshotOptions::default();
         let start = Instant::now();
         let deadline = start + timeout;
 
@@ -171,12 +160,9 @@ where
             // Read status before the frame so an exit is never missed: if the
             // status says exited, the frame read after it is final.
             let status = self.sessions.status(&session_id)?;
-            let frame = self
-                .sessions
-                .get_snapshot_data_with_options(&session_id, options, RenderFeatures::text_only())
-                .await?;
+            let text = self.sessions.screen_text(&session_id).await?;
 
-            if let Some(matched_text) = matcher.find(&frame.text) {
+            if let Some(matched_text) = matcher.find(&text) {
                 return Ok(WaitOutcome {
                     matched_text,
                     elapsed_ms: start.elapsed().as_millis() as u64,
@@ -209,10 +195,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use agent_terminal_core::snapshot::RowEntry;
-
     use super::*;
-    use crate::daemon::pty::TermSize;
 
     // ---- Matcher: pure, synchronous unit tests ----
 
@@ -306,28 +289,8 @@ mod tests {
             Ok(self.id.clone())
         }
 
-        async fn get_snapshot_data_with_options(
-            &self,
-            _session_id: &SessionId,
-            _options: SnapshotOptions,
-            _render_features: RenderFeatures,
-        ) -> Result<SnapshotData, ApiError> {
-            let text = self.next_text();
-            Ok(SnapshotData {
-                text,
-                cursor_pos: (0, 0),
-                cursor_visible: true,
-                size: TermSize { cols: 80, rows: 24 },
-                term: "xterm-256color".to_string(),
-                elements: None,
-                content_hash: None,
-                rows: Some(vec![RowEntry {
-                    r: 0,
-                    t: String::new(),
-                    spans: vec![],
-                }]),
-                clusters: None,
-            })
+        async fn screen_text(&self, _session_id: &SessionId) -> Result<String, ApiError> {
+            Ok(self.next_text())
         }
 
         fn subscribe(&self, _session_id: &SessionId) -> Result<watch::Receiver<u64>, ApiError> {

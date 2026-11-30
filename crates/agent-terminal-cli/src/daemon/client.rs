@@ -46,12 +46,6 @@ pub type DaemonStarter =
 pub fn request_timeout(command: &Command) -> Duration {
     let ms = Duration::from_millis;
     match command {
-        Command::Snapshot {
-            await_change,
-            settle_ms,
-            timeout_ms,
-            ..
-        } if await_change.is_some() || *settle_ms > 0 => ms(*timeout_ms) + REQUEST_TIMEOUT_SLACK,
         Command::WaitFor { timeout_ms, .. } => {
             ms(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)) + REQUEST_TIMEOUT_SLACK
         }
@@ -357,7 +351,6 @@ mod tests {
     use super::*;
     use crate::daemon::paths::DirOrigin;
     use crate::daemon::server::DaemonServer;
-    use agent_terminal_core::format::RenderFeatures;
     use std::sync::{Arc, Mutex};
     use tokio::net::UnixListener;
 
@@ -369,25 +362,11 @@ mod tests {
         Err(std::io::Error::other("auto-start disabled in test"))
     }
 
-    fn snapshot(await_change: Option<u64>, settle_ms: u64, timeout_ms: u64) -> Command {
-        Command::Snapshot {
-            session: None,
-            workspace: None,
-            format: None,
-            await_change,
-            settle_ms,
-            timeout_ms,
-            render_features: RenderFeatures::full(),
-        }
-    }
-
     #[test]
     fn request_timeout_derivation() {
         let s = Duration::from_secs;
         assert_eq!(request_timeout(&Command::ListSessions), s(15));
-        assert_eq!(request_timeout(&snapshot(None, 0, 60_000)), s(15));
-        assert_eq!(request_timeout(&snapshot(Some(1), 0, 60_000)), s(65));
-        assert_eq!(request_timeout(&snapshot(None, 100, 2_000)), s(7));
+        assert_eq!(request_timeout(&Command::Diff { session: None }), s(15));
         let wait = |t| Command::WaitFor {
             pattern: "x".into(),
             timeout_ms: t,

@@ -2,7 +2,6 @@
 
 pub mod caller;
 pub mod client;
-pub mod history;
 pub mod input;
 pub mod modes;
 pub mod paths;
@@ -13,4 +12,3 @@ pub mod session;
 pub mod snapshot;
 pub mod terminal;
 pub mod wait;
-pub mod workspace;

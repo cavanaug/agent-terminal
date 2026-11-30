@@ -10,13 +10,14 @@ name = "agent-terminal"
 path = "src/main.rs"
 
 [dependencies]
-agent-terminal-core = { path = "../agent-terminal-core" }
+agent-terminal-core = { path = "../agent-terminal-core", features = ["clap"] }
+shell-words = "1"
 
 tokio = { workspace = true }
 clap = { workspace = true }
 clap_complete = "4"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
