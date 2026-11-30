@@ -133,6 +133,17 @@ impl ScreenDiff {
     }
 }
 
+/// One past the last non-blank row (text or spans) of `snapshot`.
+fn used_rows(snapshot: &ScreenSnapshot) -> usize {
+    snapshot
+        .rows
+        .iter()
+        .filter(|r| !r.t.is_empty() || !r.spans.is_empty())
+        .map(|r| r.r as usize + 1)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Compare two screens. `baseline` names what `before` is (see
 /// [`ScreenDiff::baseline`]).
 #[must_use]
@@ -141,10 +152,16 @@ pub fn diff_screens(
     after: &ScreenSnapshot,
     baseline: impl Into<String>,
 ) -> ScreenDiff {
-    let old = before.row_texts();
-    let new = after.row_texts();
-    let old_spans = before.row_spans();
-    let new_spans = after.row_spans();
+    // Rows below the last non-blank row of either screen are noise.
+    let used = used_rows(before).max(used_rows(after));
+    let mut old = before.row_texts();
+    let mut new = after.row_texts();
+    let mut old_spans = before.row_spans();
+    let mut new_spans = after.row_spans();
+    old.truncate(used);
+    new.truncate(used);
+    old_spans.truncate(used);
+    new_spans.truncate(used);
 
     let ops = capture_diff_slices(Algorithm::Myers, &old, &new);
 
@@ -280,6 +297,21 @@ mod tests {
         let text = d.render_text();
         assert!(text.starts_with("@@ -1,"), "{text}");
         assert!(text.contains("\n-old\n+new\n"), "{text}");
+    }
+
+    #[test]
+    fn blank_tail_rows_are_not_context() {
+        let before = snap(&["$"], (0, 1), "1");
+        let after = snap(&["$ ls", "a.txt"], (1, 5), "2");
+        let d = diff_screens(&before, &after, "last");
+        assert_eq!(d.hunks.len(), 1);
+        let h = &d.hunks[0];
+        assert_eq!((h.before_len, h.after_len), (2, 2));
+        let text = d.render_text();
+        assert_eq!(
+            text,
+            "@@ -0,2 +0,2 @@\n-$\n-\n+$ ls\n+a.txt\n# cursor 0,1 -> 1,5\n"
+        );
     }
 
     #[test]
