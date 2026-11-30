@@ -519,7 +519,10 @@ async fn handle_request(
             },
         ),
 
-        Command::Diff { session } => handle_diff(&request.id, &sessions, session),
+        Command::Diff {
+            session,
+            update_baseline,
+        } => handle_diff(&request.id, &sessions, session, update_baseline),
 
         Command::ListSessions => handle_list_sessions(&request.id, &sessions),
 
@@ -706,11 +709,20 @@ fn handle_snapshot(
 }
 
 /// Handle diff command: return the previous baseline and the current screen.
-fn handle_diff(request_id: &str, sessions: &SessionManager, session: Option<String>) -> Response {
+fn handle_diff(
+    request_id: &str,
+    sessions: &SessionManager,
+    session: Option<String>,
+    update_baseline: bool,
+) -> Response {
     match sessions.resolve(session.as_deref()) {
         Ok(session) => {
-            let (before, after) =
-                snapshots::capture_for_diff(&session, sessions.next_snapshot_id());
+            let id = sessions.next_snapshot_id();
+            let (before, after) = if update_baseline {
+                snapshots::capture_for_diff(&session, id)
+            } else {
+                (None, snapshots::capture_current(&session, id))
+            };
             Response::success(request_id, ResponseData::DiffBase { before, after })
         }
         Err(e) => Response::error(request_id, e),

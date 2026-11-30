@@ -307,7 +307,12 @@ async fn snapshot_formats_and_rows() {
 async fn diff_returns_previous_snapshot_as_baseline() {
     let mut d = TestDaemon::start().await;
     let name = d.spawn(None, "cat").await;
-    let first = d.ok(Command::Diff { session: None }).await;
+    let first = d
+        .ok(Command::Diff {
+            session: None,
+            update_baseline: true,
+        })
+        .await;
     let ResponseData::DiffBase { before, after } = first else {
         panic!("{first:?}")
     };
@@ -320,38 +325,74 @@ async fn diff_returns_previous_snapshot_as_baseline() {
     })
     .await;
     d.wait_text(&name, "hello").await;
-    let second = d.ok(Command::Diff { session: None }).await;
+    let second = d
+        .ok(Command::Diff {
+            session: None,
+            update_baseline: true,
+        })
+        .await;
     let ResponseData::DiffBase { before, after } = second else {
         panic!("{second:?}")
     };
     assert_eq!(before.unwrap().snapshot_id, first_id);
     assert!(after.row_texts().iter().any(|t| t.contains("hello")));
 
+    // A diff that does not update the baseline leaves it alone.
+    let probe = d
+        .ok(Command::Diff {
+            session: None,
+            update_baseline: false,
+        })
+        .await;
+    let ResponseData::DiffBase { before: none, .. } = probe else {
+        panic!("{probe:?}")
+    };
+    assert!(none.is_none());
+
     // A snapshot also becomes the baseline.
     let snap = d.snapshot("default", SnapshotFormat::Text).await;
     assert!(snap.content.is_some());
-    let third = d.ok(Command::Diff { session: None }).await;
+    let third = d
+        .ok(Command::Diff {
+            session: None,
+            update_baseline: true,
+        })
+        .await;
     let ResponseData::DiffBase { before, .. } = third else {
         panic!("{third:?}")
     };
-    assert_eq!(before.unwrap().snapshot_id, after.snapshot_id + 1);
+    assert_eq!(before.unwrap().snapshot_id, after.snapshot_id + 2);
     d.shutdown().await;
 }
 
 #[tokio::test]
 async fn implicit_session_resolution_over_the_protocol() {
     let mut d = TestDaemon::start().await;
-    let none = d.send(Command::Diff { session: None }).await;
+    let none = d
+        .send(Command::Diff {
+            session: None,
+            update_baseline: true,
+        })
+        .await;
     assert_eq!(none.error.unwrap().code, ErrorCode::NoSession);
     d.spawn(Some("a"), "sleep 30").await;
     d.spawn(Some("b"), "sleep 30").await;
-    let many = d.send(Command::Diff { session: None }).await;
+    let many = d
+        .send(Command::Diff {
+            session: None,
+            update_baseline: true,
+        })
+        .await;
     assert_eq!(many.error.unwrap().code, ErrorCode::AmbiguousSession);
     d.ok(Command::Close {
         session: Some("b".into()),
     })
     .await;
-    d.ok(Command::Diff { session: None }).await;
+    d.ok(Command::Diff {
+        session: None,
+        update_baseline: true,
+    })
+    .await;
     let gone = d
         .send(Command::Close {
             session: Some("b".into()),

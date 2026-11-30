@@ -165,7 +165,11 @@ async fn run_with_daemon(
             session,
         },
         Commands::Snapshot(args) => snapshot_command(args, session, mode),
-        Commands::Diff(_) => Command::Diff { session },
+        Commands::Diff(args) => Command::Diff {
+            session,
+            // Only a plain `diff` moves the live baseline.
+            update_baseline: args.against.is_none(),
+        },
         Commands::Stop | Commands::Daemon(_) | Commands::Completions(_) => {
             unreachable!("handled above")
         }

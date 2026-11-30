@@ -366,7 +366,13 @@ mod tests {
     fn request_timeout_derivation() {
         let s = Duration::from_secs;
         assert_eq!(request_timeout(&Command::ListSessions), s(15));
-        assert_eq!(request_timeout(&Command::Diff { session: None }), s(15));
+        assert_eq!(
+            request_timeout(&Command::Diff {
+                session: None,
+                update_baseline: true,
+            }),
+            s(15)
+        );
         let wait = |t| Command::WaitFor {
             pattern: "x".into(),
             timeout_ms: t,

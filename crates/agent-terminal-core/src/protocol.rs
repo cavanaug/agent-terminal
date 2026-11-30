@@ -110,8 +110,15 @@ pub enum Command {
         full: bool,
     },
     /// Read the screen and return it together with the session's last
-    /// returned snapshot (the diff baseline), which it then replaces.
-    Diff { session: Option<String> },
+    /// returned snapshot (the diff baseline). With `update_baseline` (the
+    /// default) the current screen then becomes the baseline; without it
+    /// (`diff --against FILE`) the baseline is left alone and `before` is
+    /// not returned.
+    Diff {
+        session: Option<String>,
+        #[serde(default = "default_true")]
+        update_baseline: bool,
+    },
     /// Type text at cursor.
     Type {
         text: String,
@@ -362,8 +369,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"action":"close","session":"a"}"#);
-        let json = serde_json::to_string(&Command::Diff { session: None }).unwrap();
-        assert_eq!(json, r#"{"action":"diff","session":null}"#);
+        let json = serde_json::to_string(&Command::Diff {
+            session: None,
+            update_baseline: true,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"action":"diff","session":null,"update_baseline":true}"#
+        );
+        let old: Command = serde_json::from_str(r#"{"action":"diff","session":null}"#).unwrap();
+        assert_eq!(
+            old,
+            Command::Diff {
+                session: None,
+                update_baseline: true
+            }
+        );
     }
 
     #[test]

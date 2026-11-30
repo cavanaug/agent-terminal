@@ -536,6 +536,17 @@ fn diff_live_against_and_offline() {
         .iter()
         .any(|l| l["op"] == "+" && l["t"] == "hello" && l["r"] == 0));
 
+    // --against left the live baseline alone: still nothing new since last.
+    assert_eq!(sb.ok(&["type", "-s", "d", "x"]), "");
+    sb.wait_text("d", "hello\nx");
+    let live = sb.ok(&["diff", "-s", "d"]);
+    assert!(live.contains("\n+x\n"), "{live}");
+    assert!(
+        !live.contains("+hello"),
+        "baseline was not the --against file: {live}"
+    );
+
+
     let after_file = sb.root.join("after.json");
     sb.ok(&[
         "snapshot",

@@ -70,15 +70,20 @@ pub fn capture_for_diff(
     session: &Session,
     snapshot_id: u64,
 ) -> (Option<ScreenSnapshot>, ScreenSnapshot) {
+    let current = capture_current(session, snapshot_id);
+    let before = session.record_snapshot(current.clone());
+    (before, current)
+}
+
+/// Read `session` in full without touching its snapshot memory.
+pub fn capture_current(session: &Session, snapshot_id: u64) -> ScreenSnapshot {
     let frame = session.frame(FrameOptions::default());
     let meta = SnapshotMeta {
         session: session.display_name().to_string(),
         term: session.term.clone(),
         snapshot_id,
     };
-    let current = to_snapshot(&frame, &meta, &frame.rows, None);
-    let before = session.record_snapshot(current.clone());
-    (before, current)
+    to_snapshot(&frame, &meta, &frame.rows, None)
 }
 
 /// Render `frame` for `request`. Returns the reply and the full snapshot
