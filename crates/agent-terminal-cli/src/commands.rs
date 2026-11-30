@@ -24,11 +24,12 @@ use crate::daemon::caller;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::paths::RuntimePaths;
 use crate::output::{to_json, OutputMode, Success};
+use crate::skill;
 
 /// Snapshots kept per session in the default `--save` directory.
 pub const SAVED_SNAPSHOTS_KEPT: usize = 50;
 
-/// Run a client command (everything except `daemon`).
+/// Run a client command (everything except `daemon` and `batch`).
 pub fn execute(cli: &Cli, paths: &RuntimePaths, mode: OutputMode) -> Result<Success, ApiError> {
     match &cli.command {
         Commands::Completions(args) => {
@@ -44,23 +45,44 @@ pub fn execute(cli: &Cli, paths: &RuntimePaths, mode: OutputMode) -> Result<Succ
                 String::from_utf8_lossy(&script),
             ))
         }
-        Commands::Diff(DiffArgs {
-            before: Some(before),
-            after: Some(after),
-            format,
-            ..
-        }) => {
-            let before_path = absolute(before)?;
-            let after_path = absolute(after)?;
-            let diff = diff_screens(
-                &load_snapshot_file(Path::new(&before_path))?,
-                &load_snapshot_file(Path::new(&after_path))?,
-                before_path,
-            );
-            Ok(diff_success(&diff, *format, mode))
+        Commands::Skill(args) => skill::run(args),
+        Commands::Daemon(_) | Commands::Batch(_) => {
+            Err(ApiError::internal("not a single client command"))
         }
-        Commands::Daemon(_) => Err(ApiError::internal("daemon is not a client command")),
-        _ => block_on(run_with_daemon(cli, paths, mode)),
+        _ => block_on(run_step(cli, &mut Connection::new(paths), mode))?,
+    }
+}
+
+/// The daemon connection commands run against: opened on first use and
+/// shared by every step of a `batch`.
+pub struct Connection<'a> {
+    paths: &'a RuntimePaths,
+    client: Option<DaemonClient>,
+}
+
+impl<'a> Connection<'a> {
+    pub fn new(paths: &'a RuntimePaths) -> Self {
+        Self {
+            paths,
+            client: None,
+        }
+    }
+
+    async fn client(&mut self) -> Result<&mut DaemonClient, ApiError> {
+        if self.client.is_none() {
+            self.client = Some(DaemonClient::connect(self.paths).await?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
+
+    /// Send `command`; a lost connection is dropped so the next command
+    /// reconnects.
+    async fn request(&mut self, command: Command) -> Result<ResponseData, ApiError> {
+        let result = request(self.client().await?, command).await;
+        if matches!(&result, Err(e) if e.code == ErrorCode::DaemonUnavailable) {
+            self.client = None;
+        }
+        result
     }
 }
 
@@ -73,14 +95,13 @@ fn absolute(path: &str) -> Result<String, ApiError> {
     caller::absolutize(path).map_err(io_error)
 }
 
-fn block_on<F: std::future::Future<Output = Result<Success, ApiError>>>(
-    future: F,
-) -> Result<Success, ApiError> {
-    tokio::runtime::Builder::new_current_thread()
+/// Run `future` on a fresh single-threaded runtime.
+pub fn block_on<F: std::future::Future<Output = T>, T>(future: F) -> Result<T, ApiError> {
+    Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| ApiError::internal(format!("Failed to start async runtime: {e}")))?
-        .block_on(future)
+        .block_on(future))
 }
 
 async fn request(client: &mut DaemonClient, command: Command) -> Result<ResponseData, ApiError> {
@@ -95,20 +116,43 @@ async fn request(client: &mut DaemonClient, command: Command) -> Result<Response
         .ok_or_else(|| ApiError::internal("Daemon returned an empty response"))
 }
 
-async fn run_with_daemon(
+/// Run one daemon-side (or offline `diff`) command against `conn`.
+pub async fn run_step(
     cli: &Cli,
-    paths: &RuntimePaths,
+    conn: &mut Connection<'_>,
     mode: OutputMode,
 ) -> Result<Success, ApiError> {
     let session = cli.session.clone();
 
+    if let Commands::Diff(DiffArgs {
+        before: Some(before),
+        after: Some(after),
+        format,
+        ..
+    }) = &cli.command
+    {
+        let before_path = absolute(before)?;
+        let after_path = absolute(after)?;
+        let diff = diff_screens(
+            &load_snapshot_file(Path::new(&before_path))?,
+            &load_snapshot_file(Path::new(&after_path))?,
+            before_path,
+        );
+        return Ok(diff_success(&diff, *format, mode));
+    }
+
     if let Commands::Stop = cli.command {
         // `stop` never starts a daemon and works across protocol versions.
-        let Some(mut client) = DaemonClient::connect_existing(paths).await else {
+        let client = match conn.client.take() {
+            Some(client) => Some(client),
+            None => DaemonClient::connect_existing(conn.paths).await,
+        };
+        let Some(mut client) = client else {
             return Ok(Success::quiet(json!({"stopped": false})));
         };
         request(&mut client, Command::Shutdown).await?;
-        wait_for_socket_removal(paths).await;
+        drop(client);
+        wait_for_socket_removal(conn.paths).await;
         return Ok(Success::quiet(json!({"stopped": true})));
     }
 
@@ -204,8 +248,15 @@ async fn run_with_daemon(
             // Only a plain `diff` moves the live baseline.
             update_baseline: args.against.is_none(),
         },
-        Commands::Stop | Commands::Daemon(_) | Commands::Completions(_) => {
-            unreachable!("handled above")
+        Commands::Stop
+        | Commands::Daemon(_)
+        | Commands::Completions(_)
+        | Commands::Batch(_)
+        | Commands::Skill(_) => {
+            return Err(ApiError::invalid_input(format!(
+                "'{}' is not a daemon command",
+                command_name(&cli.command)
+            )))
         }
     };
 
@@ -221,8 +272,7 @@ async fn run_with_daemon(
         _ => None,
     };
 
-    let mut client = DaemonClient::connect(paths).await?;
-    let data = request(&mut client, command).await?;
+    let data = conn.request(command).await?;
 
     match (&cli.command, data) {
         (Commands::Spawn(_), ResponseData::SessionCreated { session_id, name }) => {
@@ -253,6 +303,29 @@ async fn run_with_daemon(
             "Unexpected daemon response: {}",
             to_json(&other, false)
         ))),
+    }
+}
+
+/// The subcommand's name as typed (`batch`, `skill`, …).
+pub fn command_name(command: &Commands) -> &'static str {
+    match command {
+        Commands::Spawn(_) => "spawn",
+        Commands::Ls => "ls",
+        Commands::Close(_) => "close",
+        Commands::Stop => "stop",
+        Commands::Daemon(_) => "daemon",
+        Commands::Send(_) => "send",
+        Commands::Type(_) => "type",
+        Commands::Press(_) => "press",
+        Commands::Click(_) => "click",
+        Commands::Scroll(_) => "scroll",
+        Commands::Resize(_) => "resize",
+        Commands::Wait(_) => "wait",
+        Commands::Snapshot(_) => "snapshot",
+        Commands::Diff(_) => "diff",
+        Commands::Batch(_) => "batch",
+        Commands::Skill(_) => "skill",
+        Commands::Completions(_) => "completions",
     }
 }
 

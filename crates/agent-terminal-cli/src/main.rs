@@ -1,9 +1,11 @@
 //! agent-terminal CLI and daemon entry point.
 
 mod args;
+mod batch;
 mod commands;
 mod daemon;
 mod output;
+mod skill;
 
 use std::io;
 
@@ -49,6 +51,9 @@ fn run() -> i32 {
     }
 
     init_logging(LogTarget::Stderr, "warn");
+    if let Commands::Batch(args) = &cli.command {
+        return batch::run(&cli, args, &paths, mode);
+    }
     let outcome = commands::execute(&cli, &paths, mode);
     output::emit(&output::render(mode, &outcome))
 }

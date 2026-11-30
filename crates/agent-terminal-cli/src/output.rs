@@ -78,6 +78,21 @@ pub fn render(mode: OutputMode, outcome: &Result<Success, ApiError>) -> Rendered
     }
 }
 
+/// The `--json` envelope for an outcome.
+pub fn envelope(outcome: &Result<Success, ApiError>) -> Value {
+    match outcome {
+        Ok(success) => json!({"ok": true, "data": success.data}),
+        Err(error) => json!({
+            "ok": false,
+            "error": {
+                "code": error.code.as_str(),
+                "message": error.message,
+                "hint": error.suggestion,
+            }
+        }),
+    }
+}
+
 pub fn render_success(mode: OutputMode, success: &Success) -> Rendered {
     if mode.json {
         let envelope = json!({"ok": true, "data": success.data});
@@ -97,14 +112,7 @@ pub fn render_success(mode: OutputMode, success: &Success) -> Rendered {
 
 pub fn render_error(mode: OutputMode, error: &ApiError) -> Rendered {
     if mode.json {
-        let envelope = json!({
-            "ok": false,
-            "error": {
-                "code": error.code.as_str(),
-                "message": error.message,
-                "hint": error.suggestion,
-            }
-        });
+        let envelope = envelope(&Err(error.clone()));
         Rendered {
             stdout: format!("{}\n", to_json(&envelope, mode.pretty)),
             stderr: String::new(),

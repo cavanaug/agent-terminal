@@ -197,6 +197,32 @@ Rows are 0-based. Text output is unified-diff-like; '# cursor' and
 '# style changed rows' lines report cursor moves and style-only changes.")]
     Diff(DiffArgs),
 
+    /// Run several commands over one daemon connection
+    #[command(after_help = "\
+Each STEP is a command line (shell quoting rules) or a JSON array of argv
+strings. With no STEP, steps are read from stdin, one per line; blank lines
+and lines starting with # are skipped. Global flags given to batch (-s,
+--json, --pretty) apply to every step unless the step sets its own.
+batch, daemon, completions and skill cannot be steps.
+
+Stops at the first failing step (--keep-going runs the rest); the exit code
+is that step's. Text mode prints each step's output in order, failures on
+stderr as 'step N: error[CODE]: …'. JSON mode prints one line:
+{\"ok\":BOOL,\"data\":{\"steps\":[ENVELOPE,…]}}.
+
+Examples:
+  agent-terminal -s sh batch \"send 'ls<CR>' --settle 200\" \"snapshot --format text\"
+  printf '%s\\n' '[\"press\",\"Down\"]' 'snapshot' | agent-terminal -s sh batch")]
+    Batch(BatchArgs),
+
+    /// Print the bundled agent guide (or another bundled doc)
+    #[command(after_help = "\
+Examples:
+  agent-terminal skill                                       # the main guide
+  agent-terminal skill --list                                # every bundled doc
+  agent-terminal skill agent-terminal/references/key-notation")]
+    Skill(SkillArgs),
+
     /// Print shell completions
     #[command(after_help = "\
 Examples:
@@ -639,6 +665,32 @@ impl WaitArgs {
             exit: self.exit,
         }
     }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct BatchArgs {
+    /// Keep running the remaining steps after a failure
+    #[arg(long)]
+    pub keep_going: bool,
+
+    /// Steps: command lines or JSON argv arrays [default: read from stdin]
+    #[arg(value_name = "STEP")]
+    pub steps: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SkillArgs {
+    /// Doc to print (see --list)
+    #[arg(
+        value_name = "NAME",
+        default_value = "agent-terminal",
+        conflicts_with = "list"
+    )]
+    pub name: String,
+
+    /// List the bundled docs
+    #[arg(long)]
+    pub list: bool,
 }
 
 #[derive(Debug, clap::Args)]
