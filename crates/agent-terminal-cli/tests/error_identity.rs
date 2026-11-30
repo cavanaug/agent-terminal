@@ -35,22 +35,23 @@ impl RuntimeSandbox {
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self.home.join(".agent-terminal")
+        self.root.join("run")
     }
 
     fn socket_path(&self) -> PathBuf {
-        self.runtime_dir().join("default.sock")
+        self.runtime_dir().join("test.sock")
     }
 
     fn pid_path(&self) -> PathBuf {
-        self.runtime_dir().join("default.pid")
+        self.runtime_dir().join("test.pid")
     }
 
     fn command(&self) -> Command {
         let mut command = Command::new(agent_terminal());
         command
             .env_remove("AGENT_TERMINAL_SESSION")
-            .env_remove("AGENT_TERMINAL_SOCKET_DIR")
+            .env("AGENT_TERMINAL_SOCKET_DIR", self.runtime_dir())
+            .env("AGENT_TERMINAL_INSTANCE", "test")
             .env("HOME", &self.home)
             .env("XDG_RUNTIME_DIR", "")
             .env("RUST_LOG", "error");
