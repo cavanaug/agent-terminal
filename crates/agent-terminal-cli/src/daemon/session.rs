@@ -1706,24 +1706,33 @@ mod tests {
 
     #[tokio::test]
     async fn kill_all_is_concurrent() {
+        const STUBBORN: &str = "trap '' HUP; while :; do sleep 0.05; done";
         let manager = SessionManager::new();
+
+        // Baseline: one session through the same escalation.
+        manager
+            .create_session(opts(&["sh", "-c", STUBBORN], Some("single")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        manager.kill_all().await;
+        let single = start.elapsed();
+
         for i in 0..4 {
             manager
-                .create_session(opts(
-                    &["sh", "-c", "trap '' HUP; while :; do sleep 0.05; done"],
-                    Some(&format!("s{i}")),
-                ))
+                .create_session(opts(&["sh", "-c", STUBBORN], Some(&format!("s{i}"))))
                 .await
                 .unwrap();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         let start = Instant::now();
         manager.kill_all().await;
-        // Each needs HUP(100ms)+TERM; serial would be >= 4 * 100ms.
+        let all = start.elapsed();
+        // Serial would take ~4x a single kill.
         assert!(
-            start.elapsed() < Duration::from_millis(350),
-            "{:?}",
-            start.elapsed()
+            all < single.mul_f64(2.5),
+            "4 kills took {all:?}, one took {single:?}"
         );
         assert_eq!(manager.session_count(), 0);
     }
