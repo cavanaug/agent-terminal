@@ -52,7 +52,8 @@ Single quotes also stop the shell from expanding `$`, `!`, and `*`.
 | Repeat a key | `press --repeat` | `press Down --repeat 5` |
 
 - `send`: text outside `<…>` is literal; `<…>` is a key. A newline in the
-  text is sent as Enter.
+  text is sent as Enter. Several arguments are concatenated with no
+  separator: `send 'ls -la' '<CR>'` = `send 'ls -la<CR>'`.
 - `type`: nothing is interpreted — no `<…>`, no backslash escapes. Several
   arguments are joined with one space. `--paste auto|always|never` controls
   bracketed paste (default `auto`: only when the program enabled it and the
@@ -87,6 +88,9 @@ agent-terminal press -s app Enter --until-change --settle 100 --snapshot
 agent-terminal send -s ai 'summarize the repo<CR>' --until-change --settle 3000 -t 120000
 ```
 
+`--until`/`--until-regex` (like `wait`) match the untrimmed screen — rows
+joined by `\n`, trailing spaces kept — so `--until '$ '` can match a prompt.
+
 Choose the condition carefully: `--until` matches anywhere on the screen,
 including the command you just typed (`send 'echo done<CR>' --until done`
 returns immediately). Wait for output only the program prints, or use
@@ -99,16 +103,20 @@ blindly; take a snapshot first.
 
 ```bash
 agent-terminal wait -s app 'Ready'                 # text appears
-agent-terminal wait -s app --regex 'error|warning' # regex matches
+agent-terminal wait -s app --regex 'error|warning' # regex matches (-r RE; not with TEXT)
+agent-terminal wait -s sh '$ '                     # prompt, trailing space included
 agent-terminal wait -s app 'Loading…' --gone       # spinner/text disappears
+agent-terminal wait -s app -r '[0-9]+%' --gone     # regex no longer matches
 agent-terminal wait -s app --change                # screen changed since last input
 agent-terminal wait -s app --stable 500            # quiet for 500 ms
 agent-terminal wait -s app 'Done' --stable 200     # appears, then quiet
-agent-terminal wait -s job --exit -t 600000        # program exits
+agent-terminal wait -s job --exit -t 600000        # program exits (exit 0 whatever its status)
 agent-terminal wait -s app 'Ready' --snapshot      # and print the screen
 ```
 
-`wait` prints nothing on success; use the exit code. Prefer `wait`/observe
+`wait` prints nothing on success; use the exit code. For `--exit`, the
+program's own status is in `--json` output (`data.exit_code` or
+`data.signal`) and in the snapshot header (`status=exited(1)`). Prefer `wait`/observe
 flags over `sleep`.
 
 ## Snapshot recipes

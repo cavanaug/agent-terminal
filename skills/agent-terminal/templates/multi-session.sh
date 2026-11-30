@@ -22,7 +22,7 @@ agent-terminal spawn --name "$SH" --env PS1='$ ' -- bash --noprofile --norc -i >
 agent-terminal spawn --name "$ED" -- vi "$FILE" >/dev/null
 agent-terminal spawn --name "$MON" --size 120x30 -- top >/dev/null
 
-agent-terminal wait -s "$SH" '$' -t 5000
+agent-terminal wait -s "$SH" '$ ' -t 5000
 agent-terminal wait -s "$ED" '~' -t 5000
 agent-terminal wait -s "$MON" --regex 'load average|Load Avg' -t 5000
 

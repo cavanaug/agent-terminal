@@ -2,7 +2,7 @@
 
 Two commands take keys:
 
-- `send STR` — **vim notation**: literal text mixed with `<…>` key tokens.
+- `send STR...` — **vim notation**: literal text mixed with `<…>` key tokens.
 - `press KEY...` — one **key token** per word, in several spellings.
 
 `type TEXT` takes no notation at all: every character is sent literally.
@@ -20,6 +20,8 @@ agent-terminal send 'ls<CR>'
 agent-terminal send $'line one\nline two'  # a newline in the text is sent as Enter
 ```
 
+- Several arguments are concatenated with no separator:
+  `send 'ls -la' '<CR>'` is `send 'ls -la<CR>'`.
 - Characters outside `<…>` are typed as text. A newline in the text (`\n` or
   `\r\n`) is sent as Enter (`\r`).
 - `<` starts a key token only if the text up to the next `>` has the form

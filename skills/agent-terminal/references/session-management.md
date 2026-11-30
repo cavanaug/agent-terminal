@@ -94,7 +94,8 @@ An exited session is **kept**, with its final screen:
 - `snapshot` shows the final screen; the header says `status=exited(0)` and
   JSON has `"status":"exited","exit_code":0`.
 - `wait --exit` returns once the program has exited (immediately if it
-  already has); with `--json`, `data.exit_code` holds the code.
+  already has) and exits 0 whatever the program's status; with `--json`,
+  `data.exit_code` (or `data.signal`) holds it.
 - `wait TEXT` / `--regex` on an exited session checks the final screen once
   and fails with `SESSION_EXITED` (exit 5) if the text isn't there — it won't
   wait for output that can never come.
@@ -182,6 +183,7 @@ Several sessions side by side — always name them and pass `-s`:
 agent-terminal spawn --name ed -- vim main.py
 agent-terminal spawn --name run --env PS1='$ ' -- bash --noprofile --norc -i
 agent-terminal send -s ed 'iprint("hi")<Esc>:w<CR>'
+agent-terminal wait -s run '$ '
 agent-terminal send -s run 'python main.py<CR>' --until hi
 agent-terminal close ed
 agent-terminal close run

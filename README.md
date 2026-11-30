@@ -65,7 +65,7 @@ Windows is not supported (the runtime needs Unix sockets and POSIX PTYs).
 agent-terminal spawn --name sh --env PS1='$ ' -- bash --noprofile --norc -i
 
 # Wait until the prompt is on screen
-agent-terminal wait -s sh '$'
+agent-terminal wait -s sh '$ '
 
 # Run a command and wait for its output, then for the screen to settle
 agent-terminal send -s sh 'echo $((6*7))<CR>' --until 42 --settle 100
@@ -122,13 +122,14 @@ minutes.
 
 | Command | Sends | Use it for |
 |---|---|---|
-| `send STR` | Text **and** keys in vim notation | Most input: `'ihello<Esc>:wq<CR>'` |
+| `send STR...` | Text **and** keys in vim notation (arguments are concatenated) | Most input: `'ihello<Esc>:wq<CR>'` |
 | `type TEXT` | Literal text, nothing interpreted (bracketed paste when the program enabled it) | Pasting arbitrary text, code, paths with `<` or `\` |
 | `press KEY...` | Individual keys | `Enter`, `C-c`, `Down --repeat 5` |
 
 ```bash
 agent-terminal send ':wq<CR>'
 agent-terminal send 'ihello<Esc>' --delay 20          # one key/char every 20 ms
+agent-terminal send 'ls -la' '<CR>'                   # = send 'ls -la<CR>' (no separator added)
 agent-terminal type 'if a < b { x = "C:\new" }'       # arrives exactly as written
 agent-terminal press Enter
 agent-terminal press C-c
@@ -195,19 +196,27 @@ On timeout the command exits 4 (`TIMEOUT`); the input **was** sent.
 
 ```bash
 agent-terminal wait 'Ready'                 # text appears
-agent-terminal wait --regex 'error|warning' # regex matches
+agent-terminal wait --regex 'error|warning' # regex matches (or: -r 'error|warning')
 agent-terminal wait 'Loading' --gone        # text disappears
+agent-terminal wait -r '[0-9]+%' --gone     # regex no longer matches
 agent-terminal wait --change                # screen changes after the last input
 agent-terminal wait --change 5f0c1d9e2a7b4c83   # screen hash differs from this one
 agent-terminal wait --stable 500            # unchanged for 500 ms
 agent-terminal wait 'Done' --stable 200     # condition first, then stable
-agent-terminal wait --exit -t 60000         # program exits
+agent-terminal wait --exit -t 60000         # program exits (exit 0 whatever its status)
 agent-terminal wait 'Ready' --snapshot      # print the screen when done
 ```
 
-One primary condition (text, `--regex`, `--change` or `--exit`), or
-`--stable` alone. Default timeout 30000 ms. Waits are event-driven, not
-polled. Waiting for text on an exited session checks the final screen once
+One primary condition (TEXT, `--regex RE`, `--change` or `--exit`), or
+`--stable` alone; `--gone` works with TEXT or `--regex`. Default timeout
+30000 ms. Waits are event-driven, not polled.
+
+- TEXT, `--regex` and the observe flags `--until`/`--until-regex` match the
+  **untrimmed** screen: rows joined by `\n`, trailing spaces kept, so
+  `wait '$ '` matches a prompt.
+- `wait --exit` succeeds once the program has exited, whatever its exit
+  status; read it from `data.exit_code` / `data.signal` with `--json`, or
+  from `ls` / the snapshot header (`status=exited(1)`). Waiting for text on an exited session checks the final screen once
 and fails with `SESSION_EXITED` if it isn't there.
 
 ## snapshot
