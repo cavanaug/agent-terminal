@@ -57,6 +57,8 @@ pub enum MouseError {
         /// Largest representable 1-based coordinate.
         max: u16,
     },
+    /// A modifier the current mouse mode cannot report.
+    UnsupportedModifier { reason: String },
 }
 
 impl MouseError {
@@ -65,6 +67,7 @@ impl MouseError {
         match self {
             MouseError::NotEnabled => "MOUSE_NOT_ENABLED",
             MouseError::OutOfRange { .. } => "INVALID_INPUT",
+            MouseError::UnsupportedModifier { .. } => "UNSUPPORTED_KEY",
         }
     }
 
@@ -79,6 +82,9 @@ impl MouseError {
             MouseError::OutOfRange { max, .. } => Some(format!(
                 "The program's mouse encoding only supports coordinates up to {max}."
             )),
+            MouseError::UnsupportedModifier { .. } => {
+                Some("Click without the modifier, or send the equivalent keys.".to_string())
+            }
         }
     }
 }
@@ -91,6 +97,9 @@ impl fmt::Display for MouseError {
                 f,
                 "mouse position row {row}, col {col} is out of range (max {max})"
             ),
+            MouseError::UnsupportedModifier { reason } => {
+                write!(f, "unsupported mouse modifier: {reason}")
+            }
         }
     }
 }
@@ -100,9 +109,11 @@ impl std::error::Error for MouseError {}
 /// Encode a click at 0-based `row`/`col`.
 ///
 /// Button codes: Left 0, Middle 1, Right 2, wheel up 64, wheel down 65, plus
-/// shift 4, alt 8, ctrl 16 (super has no xterm encoding and is ignored).
-/// [`MouseMode::Press`] (X10) sends the press only and, like xterm, without
-/// modifier bits; other modes send press + release (release is button 3 in
+/// shift 4, alt 8, ctrl 16. Modifiers are never dropped: super (which xterm
+/// mouse reporting cannot express) and any modifier in [`MouseMode::Press`]
+/// (X10, which reports no modifiers) are [`MouseError::UnsupportedModifier`].
+/// [`MouseMode::Press`] sends the press only; other modes send press +
+/// release (release is button 3 in
 /// Default/Utf8, the same button with final `m` in SGR). Wheel buttons never
 /// send a release. `double` sends the click twice.
 pub fn encode_click(
@@ -118,11 +129,17 @@ pub fn encode_click(
         return Err(MouseError::NotEnabled);
     }
     let x10 = mode == MouseMode::Press;
-    let mod_bits = if x10 {
-        0
-    } else {
-        4 * u32::from(mods.shift) + 8 * u32::from(mods.alt) + 16 * u32::from(mods.ctrl)
-    };
+    if mods.super_ {
+        return Err(MouseError::UnsupportedModifier {
+            reason: "xterm mouse reporting has no super modifier".into(),
+        });
+    }
+    if x10 && !mods.is_empty() {
+        return Err(MouseError::UnsupportedModifier {
+            reason: "the program uses X10 mouse mode, which reports no modifiers".into(),
+        });
+    }
+    let mod_bits = 4 * u32::from(mods.shift) + 8 * u32::from(mods.alt) + 16 * u32::from(mods.ctrl);
     let (code, wheel) = match button {
         Button::Left => (0, false),
         Button::Middle => (1, false),
@@ -306,24 +323,79 @@ mod tests {
     }
 
     #[test]
-    fn x10_press_only_without_modifiers() {
+    fn x10_press_only() {
         let got = click(Button::Left, 0, 0, MouseMode::Press, MouseEncoding::Default);
         assert_eq!(got, b"\x1b[M\x20\x21\x21");
-        let ctrl = Mods {
-            ctrl: true,
-            ..Mods::NONE
+        let got = click(Button::Right, 1, 2, MouseMode::Press, MouseEncoding::Sgr);
+        assert_eq!(got, b"\x1b[<2;3;2M");
+    }
+
+    #[test]
+    fn x10_rejects_any_modifier() {
+        for mods in [
+            Mods { ctrl: true, ..NONE },
+            Mods { alt: true, ..NONE },
+            Mods {
+                shift: true,
+                ..NONE
+            },
+        ] {
+            let err = encode_click(
+                Button::Left,
+                0,
+                0,
+                mods,
+                MouseMode::Press,
+                MouseEncoding::Sgr,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, MouseError::UnsupportedModifier { .. }),
+                "{mods:?}"
+            );
+            assert_eq!(err.code(), "UNSUPPORTED_KEY");
+            assert!(err.hint().is_some());
+        }
+    }
+
+    #[test]
+    fn super_rejected_in_every_mode() {
+        let sup = Mods {
+            super_: true,
+            ..NONE
         };
-        let got = encode_click(
-            Button::Left,
-            1,
-            2,
-            ctrl,
+        for mode in [
             MouseMode::Press,
-            MouseEncoding::Sgr,
-            false,
-        )
-        .unwrap();
-        assert_eq!(got, b"\x1b[<0;3;2M");
+            MouseMode::PressRelease,
+            MouseMode::ButtonMotion,
+            MouseMode::AnyMotion,
+        ] {
+            for enc in [
+                MouseEncoding::Default,
+                MouseEncoding::Utf8,
+                MouseEncoding::Sgr,
+            ] {
+                let err = encode_click(Button::Left, 0, 0, sup, mode, enc, false).unwrap_err();
+                assert!(
+                    matches!(err, MouseError::UnsupportedModifier { .. }),
+                    "{mode:?} {enc:?}"
+                );
+            }
+        }
+        // mouse not enabled still wins
+        assert_eq!(
+            encode_click(
+                Button::Left,
+                0,
+                0,
+                sup,
+                MouseMode::None,
+                MouseEncoding::Sgr,
+                false
+            ),
+            Err(MouseError::NotEnabled)
+        );
     }
 
     #[test]
