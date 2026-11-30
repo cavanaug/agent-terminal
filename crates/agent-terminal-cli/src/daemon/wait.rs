@@ -16,7 +16,7 @@ use agent_terminal_core::error::ApiError;
 use agent_terminal_core::protocol::{Observe, WaitCondition};
 use tokio::sync::watch;
 
-use crate::daemon::session::{Session, SessionStatus, SAFETY_TICK};
+use crate::daemon::session::{ScreenRead, Session, SessionStatus, SAFETY_TICK};
 
 /// Compiled-regex size limit, to bound compilation cost.
 const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
@@ -27,10 +27,8 @@ pub trait WaitSource {
     fn subscribe(&self) -> watch::Receiver<u64>;
     /// Lifecycle status.
     fn status(&self) -> SessionStatus;
-    /// Current screen hash and, when `with_text`, the screen text.
-    fn hash_and_text(&self, with_text: bool) -> (String, Option<String>);
-    /// When the terminal state last changed.
-    fn last_change_at(&self) -> Instant;
+    /// Hash, text (when `with_text`) and last-change time, from one lock.
+    fn read_screen(&self, with_text: bool) -> ScreenRead;
 }
 
 impl WaitSource for Session {
@@ -42,12 +40,8 @@ impl WaitSource for Session {
         Session::status(self)
     }
 
-    fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
-        Session::hash_and_text(self, with_text)
-    }
-
-    fn last_change_at(&self) -> Instant {
-        Session::last_change_at(self)
+    fn read_screen(&self, with_text: bool) -> ScreenRead {
+        Session::read_screen(self, with_text)
     }
 }
 
@@ -296,22 +290,31 @@ pub async fn wait_for<S: WaitSource + ?Sized>(
     let with_text = matches!(plan.primary, Some(Primary::Text { .. }));
     let mut primary_met = plan.primary.is_none();
     let mut matched = None;
-    let mut quiet_since = match plan.quiet_floor {
-        Some(floor) => floor.max(source.last_change_at()),
-        None => source.last_change_at(),
+    let quiet_from = |changed_at: Instant| match plan.quiet_floor {
+        Some(floor) => floor.max(changed_at),
+        None => changed_at,
     };
+    let mut quiet_since: Option<Instant> = None;
     let mut last_hash: Option<String> = None;
 
     loop {
         changes.borrow_and_update();
         // Status before screen: "exited" means the screen read next is final.
         let status = source.status();
-        let (hash, text) = source.hash_and_text(with_text && !primary_met);
+        let ScreenRead {
+            hash,
+            text,
+            changed_at,
+        } = source.read_screen(with_text && !primary_met);
         let now = Instant::now();
-        if last_hash.as_ref().is_some_and(|h| *h != hash) {
-            quiet_since = now;
+        // Quiet time restarts at the recorded change time, read together
+        // with the screen: on the first check, and whenever the hash moved
+        // (no-op output that leaves the hash alone does not restart it).
+        if quiet_since.is_none() || last_hash.as_ref().is_some_and(|h| *h != hash) {
+            quiet_since = Some(quiet_from(changed_at));
         }
         last_hash = Some(hash.clone());
+        let quiet_since = quiet_since.unwrap_or(now);
 
         if !primary_met {
             primary_met = match plan.primary.as_ref() {
@@ -388,7 +391,7 @@ mod tests {
         changes: watch::Sender<u64>,
         status: Mutex<SessionStatus>,
         exit_after_frames: bool,
-        last_change: Instant,
+        last_change: Mutex<Instant>,
     }
 
     impl Fake {
@@ -400,7 +403,7 @@ mod tests {
                 changes: watch::channel(0).0,
                 status: Mutex::new(SessionStatus::Running),
                 exit_after_frames: false,
-                last_change: Instant::now(),
+                last_change: Mutex::new(Instant::now()),
             }
         }
 
@@ -432,7 +435,7 @@ mod tests {
             self.status.lock().unwrap().clone()
         }
 
-        fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
+        fn read_screen(&self, with_text: bool) -> ScreenRead {
             let mut q = self.frames.lock().unwrap();
             if let Some(frame) = q.pop_front() {
                 *self.last.lock().unwrap() = frame;
@@ -445,11 +448,11 @@ mod tests {
                 self.changes.send_modify(|g| *g += 1);
             }
             let (hash, text) = *self.last.lock().unwrap();
-            (hash.to_string(), with_text.then(|| text.to_string()))
-        }
-
-        fn last_change_at(&self) -> Instant {
-            self.last_change
+            ScreenRead {
+                hash: hash.to_string(),
+                text: with_text.then(|| text.to_string()),
+                changed_at: *self.last_change.lock().unwrap(),
+            }
         }
     }
 
@@ -555,6 +558,40 @@ mod tests {
         let err = wait_for(&fake, &plan, soon(100)).await.unwrap_err();
         assert_eq!(err, Unmet::Timeout { primary_met: true });
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn stable_counts_from_the_change_time_read_with_the_screen() {
+        // Last change a second ago: already stable, no waiting.
+        let fake = Fake::new(&[("1", "")]);
+        *fake.last_change.lock().unwrap() = Instant::now() - Duration::from_secs(1);
+        let plan = Plan {
+            stable: Some(Duration::from_millis(500)),
+            ..Plan::default()
+        };
+        let start = Instant::now();
+        wait_for(&fake, &plan, soon(2000)).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        // A change recorded just now (read in the same call as the screen)
+        // starts the window, even if older than the wait start would suggest.
+        let fake = Fake::new(&[("1", "")]);
+        *fake.last_change.lock().unwrap() = Instant::now();
+        let start = Instant::now();
+        wait_for(&fake, &plan, soon(2000)).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(450));
+
+        // The floor (send time) wins over an older change.
+        let fake = Fake::new(&[("1", "")]);
+        *fake.last_change.lock().unwrap() = Instant::now() - Duration::from_secs(1);
+        let plan = Plan {
+            quiet_floor: Some(Instant::now()),
+            stable: Some(Duration::from_millis(100)),
+            ..Plan::default()
+        };
+        let start = Instant::now();
+        wait_for(&fake, &plan, soon(2000)).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(90));
     }
 
     #[tokio::test]

@@ -228,13 +228,16 @@ struct Screen {
     emulator: TerminalEmulator,
     scanner: TerminalScanner,
     size: TermSize,
+    /// When the terminal state last changed; set under this lock together
+    /// with the change itself, so a reader never sees new content with an
+    /// old timestamp.
+    changed_at: Instant,
 }
 
 /// State shared between the session handle and its actor threads.
 struct Shared {
     screen: Mutex<Screen>,
     generation: watch::Sender<u64>,
-    last_change_at: Mutex<Instant>,
     status: Mutex<SessionStatus>,
     last_input_hash: Mutex<Option<String>>,
     reader_done: AtomicBool,
@@ -245,8 +248,9 @@ struct Shared {
 }
 
 impl Shared {
+    /// Notify watchers. Call after updating `Screen::changed_at` (under
+    /// the screen lock) and releasing the lock.
     fn bump(&self) {
-        *lock(&self.last_change_at) = Instant::now();
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
 
@@ -263,6 +267,7 @@ impl Shared {
                 replies.push(q.query.reply(screen.emulator.cursor_position()));
             }
             screen.emulator.feed(&bytes[pos..]);
+            screen.changed_at = Instant::now();
         }
         self.bump();
         for reply in replies {
@@ -283,6 +288,7 @@ impl Shared {
             signal: exit.signal,
             at: Utc::now(),
         };
+        lock(&self.screen).changed_at = Instant::now();
         self.bump();
     }
 }
@@ -319,6 +325,21 @@ struct SnapshotMemory {
     /// The element table of the last `--elements` snapshot: what `@eN`
     /// refs resolve against.
     elements: Option<Vec<Element>>,
+}
+
+/// What `wait` reads on each check (see [`Session::read_screen`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenRead {
+    pub hash: String,
+    pub text: Option<String>,
+    pub changed_at: Instant,
+}
+
+/// What an input encoder may depend on, read under the input lock.
+#[derive(Debug, Clone, Copy)]
+pub struct InputContext {
+    pub modes: TerminalModes,
+    pub size: TermSize,
 }
 
 /// One consistent read of the screen, taken under a single lock.
@@ -368,9 +389,9 @@ impl Session {
                 emulator: TerminalEmulator::new(opts.size),
                 scanner: TerminalScanner::new(),
                 size: opts.size,
+                changed_at: Instant::now(),
             }),
             generation,
-            last_change_at: Mutex::new(Instant::now()),
             status: Mutex::new(SessionStatus::Running),
             last_input_hash: Mutex::new(None),
             reader_done: AtomicBool::new(false),
@@ -453,7 +474,9 @@ impl Session {
         lock(&self.shared.screen).size
     }
 
-    /// The program's current terminal input modes.
+    /// The program's current terminal input modes (input encoders get them
+    /// from [`Session::write_input`]).
+    #[cfg(test)]
     pub fn modes(&self) -> TerminalModes {
         let screen = lock(&self.shared.screen);
         TerminalModes::from_parts(&screen.emulator, screen.scanner.keyboard())
@@ -464,20 +487,30 @@ impl Session {
         screen_hash(&lock(&self.shared.screen).emulator)
     }
 
-    /// Write input chunks under the per-session input lock, so they are not
-    /// interleaved with other clients' input. With a zero `delay` all chunks
-    /// go out as one write; otherwise `delay` separates consecutive chunks.
+    /// Encode and write input under the per-session input lock, so it is
+    /// not interleaved with other clients' input. `encode` gets the
+    /// program's modes and the size read under the same lock, just before
+    /// the write. With a zero `delay` all chunks go out as one write;
+    /// otherwise `delay` separates consecutive chunks.
     ///
     /// The screen hash is captured into [`Session::last_input_hash`] under the
     /// lock, immediately before the first byte is written, and returned.
     pub async fn write_input(
         &self,
-        chunks: &[Vec<u8>],
+        encode: impl FnOnce(InputContext) -> Result<Vec<Vec<u8>>, ApiError>,
         delay: Duration,
     ) -> Result<String, ApiError> {
         let _guard = self.input.lock().await;
         self.ensure_running()?;
-        let pre = self.current_hash();
+        let (context, pre) = {
+            let screen = lock(&self.shared.screen);
+            let context = InputContext {
+                modes: TerminalModes::from_parts(&screen.emulator, screen.scanner.keyboard()),
+                size: screen.size,
+            };
+            (context, screen_hash(&screen.emulator))
+        };
+        let chunks = encode(context)?;
         *lock(&self.shared.last_input_hash) = Some(pre.clone());
 
         if delay.is_zero() {
@@ -551,6 +584,7 @@ impl Session {
             let mut screen = lock(&self.shared.screen);
             screen.emulator.resize(size);
             screen.size = size;
+            screen.changed_at = Instant::now();
         }
         self.shared.bump();
         Ok(())
@@ -676,11 +710,6 @@ impl Session {
 
 /// Observation API (act-and-observe, `wait`, `click --text`).
 impl Session {
-    /// When the terminal state last changed.
-    pub fn last_change_at(&self) -> Instant {
-        *lock(&self.shared.last_change_at)
-    }
-
     /// Screen hash captured immediately before the most recent input write.
     pub fn last_input_hash(&self) -> Option<String> {
         lock(&self.shared.last_input_hash).clone()
@@ -692,10 +721,15 @@ impl Session {
         f(&lock(&self.shared.screen).emulator)
     }
 
-    /// The current screen hash and, when `with_text`, the screen text, read
-    /// under one lock.
-    pub fn hash_and_text(&self, with_text: bool) -> (String, Option<String>) {
-        self.with_screen(|t| (screen_hash(t), with_text.then(|| t.screen_text())))
+    /// The current screen hash, the screen text (when `with_text`) and when
+    /// the screen last changed, all read under one lock.
+    pub fn read_screen(&self, with_text: bool) -> ScreenRead {
+        let screen = lock(&self.shared.screen);
+        ScreenRead {
+            hash: screen_hash(&screen.emulator),
+            text: with_text.then(|| screen.emulator.screen_text()),
+            changed_at: screen.changed_at,
+        }
     }
 
     /// The `nth` (1-based) occurrence of `needle` on the current screen.
@@ -720,7 +754,8 @@ impl Session {
     }
 
     pub async fn write_bytes(&self, bytes: &[u8]) -> Result<String, ApiError> {
-        self.write_input(&[bytes.to_vec()], Duration::ZERO).await
+        let bytes = bytes.to_vec();
+        self.write_input(|_| Ok(vec![bytes]), Duration::ZERO).await
     }
 
     /// Wait until `check` yields a value, re-evaluating after every change
@@ -1562,7 +1597,7 @@ mod tests {
         rx.borrow_and_update();
         session
             .write_input(
-                &[b"hel".to_vec(), b"lo\r".to_vec()],
+                |_| Ok(vec![b"hel".to_vec(), b"lo\r".to_vec()]),
                 Duration::from_millis(10),
             )
             .await
@@ -1594,6 +1629,50 @@ mod tests {
         assert!(modes.application_cursor);
         assert_eq!(modes.kitty_flags, 3);
         assert_eq!(modes.modify_other_keys, 2);
+
+        // Encoders get the same modes, read under the input lock; a failing
+        // encoder writes nothing and leaves the pre-input hash alone.
+        let seen = std::sync::Mutex::new(None);
+        session
+            .write_input(
+                |cx| {
+                    *seen.lock().unwrap() = Some((cx.modes, cx.size));
+                    Ok(vec![])
+                },
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let (seen_modes, seen_size) = seen.lock().unwrap().unwrap();
+        assert_eq!(seen_modes, modes);
+        assert_eq!(seen_size, session.size());
+        session.resize(TermSize { cols: 30, rows: 5 }).unwrap();
+        let recorded = session.last_input_hash();
+        let err = session
+            .write_input(|_| Err(ApiError::invalid_input("nope")), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "nope");
+        assert_eq!(session.last_input_hash(), recorded);
+        assert_ne!(recorded, Some(session.current_hash()));
+        manager.kill_all().await;
+    }
+
+    #[tokio::test]
+    async fn changes_are_timestamped_with_the_screen() {
+        let manager = SessionManager::new();
+        let id = manager.create_session(opts(&["cat"], None)).await.unwrap();
+        let session = manager.get(&id).unwrap();
+        let first = session.read_screen(false).changed_at;
+        std::thread::sleep(Duration::from_millis(20));
+        session.write_bytes(b"x").await.unwrap();
+        assert!(wait_text(&session, "x").await);
+        let read = session.read_screen(true);
+        assert!(read.changed_at > first);
+        assert!(read.text.unwrap().starts_with('x'));
+        let before_resize = read.changed_at;
+        session.resize(TermSize { cols: 50, rows: 10 }).unwrap();
+        assert!(session.read_screen(false).changed_at >= before_resize);
         manager.kill_all().await;
     }
 

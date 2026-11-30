@@ -156,9 +156,10 @@ pub async fn send(
     let plan = ObservePlan::new(observe)?;
     let s = sessions.resolve(session)?;
     s.ensure_running()?;
-    let chunks = encode_send(payload, delay_ms, &s.modes())?;
     let delay = Duration::from_millis(u64::from(delay_ms));
-    let pre = s.write_input(&chunks, delay).await?;
+    let pre = s
+        .write_input(|cx| encode_send(payload, delay_ms, &cx.modes), delay)
+        .await?;
     observe_after(sessions, &s, observe, plan, pre).await
 }
 
@@ -197,8 +198,16 @@ pub async fn click(
                 })?
         }
     };
-    let bytes = encode_click_at(point, s.size(), button, double, &s.modes())?;
-    let pre = s.write_input(&[bytes], Duration::ZERO).await?;
+    let pre = s
+        .write_input(
+            |cx| {
+                Ok(vec![encode_click_at(
+                    point, cx.size, button, double, &cx.modes,
+                )?])
+            },
+            Duration::ZERO,
+        )
+        .await?;
     observe_after(sessions, &s, observe, plan, pre).await
 }
 
@@ -213,8 +222,12 @@ pub async fn scroll(
     let plan = ObservePlan::new(observe)?;
     let s = sessions.resolve(session)?;
     s.ensure_running()?;
-    let bytes = encode_scroll(direction, amount, s.size(), &s.modes())?;
-    let pre = s.write_input(&[bytes], Duration::ZERO).await?;
+    let pre = s
+        .write_input(
+            |cx| Ok(vec![encode_scroll(direction, amount, cx.size, &cx.modes)?]),
+            Duration::ZERO,
+        )
+        .await?;
     observe_after(sessions, &s, observe, plan, pre).await
 }
 
