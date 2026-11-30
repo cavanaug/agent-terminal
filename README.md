@@ -300,10 +300,14 @@ printf '%s\n' '["send","ls<CR>","--settle","200"]' 'snapshot' | agent-terminal -
 ```
 
 Each argument (or stdin line) is a command line split with shell rules, or a
-JSON array of argv strings. Global flags given to `batch` apply to every step
-unless a step overrides them. It stops at the first failure (`--keep-going`
-to continue); the exit code is the first failing step's code. With `--json`
-the output is one line: `{"ok":…,"data":{"steps":[envelope,…]}}`.
+JSON array of argv strings; on stdin, blank lines and lines starting with `#`
+are skipped. Global flags given to `batch` (`-s`, `--json`, `--pretty`) apply
+to every step unless a step overrides them; `batch`, `completions` and `skill`
+cannot be steps. It stops at the first failure (`--keep-going`
+to continue); the exit code is the first failing step's code. Text mode
+prints each step's output in order and failures on stderr as
+`step N: error[CODE]: …`. With `--json` the output is one line:
+`{"ok":…,"data":{"steps":[envelope,…]}}`.
 
 ## Output and exit codes
 

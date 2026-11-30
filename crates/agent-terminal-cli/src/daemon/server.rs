@@ -771,7 +771,7 @@ fn handle_diff(
     }
 }
 
-/// Handle list-sessions command.
+/// Handle `ls` (the `list_sessions` command).
 fn handle_list_sessions(request_id: &str, sessions: &SessionManager) -> Response {
     let session_list = sessions.list_sessions();
     Response::success(
