@@ -79,11 +79,9 @@ Examples:
     Spawn(SpawnArgs),
 
     /// List sessions (running and exited)
-    #[command(alias = "list-sessions")]
     Ls,
 
     /// Close a session: kill it if running, then remove it
-    #[command(alias = "kill")]
     Close(CloseArgs),
 
     /// Stop the daemon and every session
@@ -121,9 +119,7 @@ Examples:
     Type(TypeArgs),
 
     /// Press keys: `press Tab Tab Enter`, `press C-c`, `press Control+Shift+Up`
-    #[command(
-        alias = "key",
-        after_help = "\
+    #[command(after_help = "\
 Keys: names (Enter Tab Esc BS Up Down PageUp Home F1…F12 Space), single
 characters (a : /), with modifiers as C-x / M-x / S-Tab (tmux), <C-x> (vim)
 or Control+Alt+Shift+Super+KEY (Playwright). Each argument may hold several
@@ -133,8 +129,7 @@ current keyboard mode (e.g. C-S-c without the kitty protocol) are an error.
 Examples:
   agent-terminal press Enter
   agent-terminal press Down --repeat 3 --until-change
-  agent-terminal press 'C-x m' --delay 100"
-    )]
+  agent-terminal press 'C-x m' --delay 100")]
     Press(PressArgs),
 
     /// Click a cell, an element (@eN) or on-screen text
@@ -154,9 +149,7 @@ The program must have enabled mouse reporting (exit 7 otherwise; use keys).")]
     Resize(ResizeArgs),
 
     /// Wait for text, a regex, a screen change, a quiet screen, or exit
-    #[command(
-        alias = "wait-for",
-        after_help = "\
+    #[command(after_help = "\
 Conditions (exactly one of TEXT, -r, --change, --exit; or --stable alone):
   wait 'Ready'                 text appears          wait --gone Loading
   wait -r 'v[0-9]+'            regex matches
@@ -165,8 +158,7 @@ Conditions (exactly one of TEXT, -r, --change, --exit; or --stable alone):
   wait --exit                  process exits (JSON data has exit_code)
 
 Prints nothing on success; JSON data: {matched, elapsed_ms, hash, exit_code}.
-On an exited session an unmet TEXT/regex fails at once with SESSION_EXITED."
-    )]
+On an exited session an unmet TEXT/regex fails at once with SESSION_EXITED.")]
     Wait(WaitArgs),
 
     /// Print the screen
@@ -816,17 +808,18 @@ mod tests {
     }
 
     #[test]
-    fn hidden_aliases_parse() {
-        assert!(matches!(parse(&["list-sessions"]).command, Commands::Ls));
-        assert!(matches!(parse(&["kill"]).command, Commands::Close(_)));
-        assert!(matches!(
-            parse(&["key", "Enter"]).command,
-            Commands::Press(_)
-        ));
-        assert!(matches!(
-            parse(&["wait-for", "x"]).command,
-            Commands::Wait(_)
-        ));
+    fn pre_v1_command_names_are_gone() {
+        for old in [
+            vec!["list-sessions"],
+            vec!["kill"],
+            vec!["key", "Enter"],
+            vec!["wait-for", "x"],
+        ] {
+            let argv: Vec<&str> = std::iter::once("agent-terminal")
+                .chain(old.clone())
+                .collect();
+            assert!(Cli::try_parse_from(argv).is_err(), "{old:?} must not parse");
+        }
         let mut help = Vec::new();
         Cli::command().write_help(&mut help).unwrap();
         let help = String::from_utf8(help).unwrap();

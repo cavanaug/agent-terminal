@@ -263,10 +263,10 @@ fn session_resolution_and_naming_exit_codes() {
     assert_eq!(sb.ok(&["spawn", "--", "sleep", "60"]), "s1\n");
     assert!(sb.ok(&["snapshot"]).starts_with("# session=default "));
 
-    // close by positional name, by -s, and the hidden `kill` alias.
+    // close by positional name and by -s.
     sb.ok(&["close", "s1"]);
     sb.ok(&["-s", "b", "close"]);
-    sb.ok(&["kill", "-s", "a"]);
+    sb.ok(&["-s", "a", "close"]);
     let names: Vec<Value> = sb.data(&["ls"])["sessions"]
         .as_array()
         .unwrap()
@@ -658,6 +658,10 @@ fn removed_commands_and_flags_are_rejected() {
     let sb = Sandbox::new();
     for args in [
         vec!["examples"],
+        vec!["list-sessions"],
+        vec!["kill"],
+        vec!["key", "Enter"],
+        vec!["wait-for", "x"],
         vec!["snapshot", "--await-change", "1"],
         vec!["snapshot", "--settle", "100"],
         vec!["spawn", "--workspace", "/tmp", "--", "true"],

@@ -58,8 +58,10 @@ the migration table below. The agent guide is now built into the binary:
   used; the fallback is `$TMPDIR/agent-terminal-$UID`.
 - Exited sessions are kept (until `close` or 10 minutes), so their names stay
   taken.
-- Removed: `examples` (use `skill`), `snapshot --await-change/--settle/--workspace`,
-  `diff snapshot`, `spawn --workspace`.
+- Removed: `examples` (use `skill`), `key` (use `press`), `wait-for` (use
+  `wait`), `list-sessions` (use `ls`), `kill` (use `close`),
+  `snapshot --await-change/--settle/--workspace`, `diff snapshot`,
+  `spawn --workspace`. There are no aliases for the old names.
 
 ### Migration
 
