@@ -13,12 +13,20 @@ fn agent_terminal() -> &'static str {
     env!("CARGO_BIN_EXE_agent-terminal")
 }
 
+/// Unique per call: pid + a process-wide counter (clock resolution alone is
+/// too coarse on macOS, where parallel tests collided on the same name).
 fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{}-{}", std::process::id(), nanos % 1_000_000_000)
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        nanos % 1_000_000
+    )
 }
 
 struct Sandbox {
