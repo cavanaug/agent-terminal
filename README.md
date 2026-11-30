@@ -65,7 +65,7 @@ Windows is not supported (the runtime needs Unix sockets and POSIX PTYs).
 agent-terminal spawn --name sh --env PS1='$ ' -- bash --noprofile --norc -i
 
 # Wait until the prompt is on screen
-agent-terminal wait -s sh '$ '
+agent-terminal wait -s sh '$'
 
 # Run a command and wait for its output, then for the screen to settle
 agent-terminal send -s sh 'echo $((6*7))<CR>' --until 42 --settle 100
