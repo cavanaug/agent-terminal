@@ -75,7 +75,7 @@ impl Sandbox {
     }
 
     fn sessions(&self) -> Vec<Value> {
-        self.json(&["list-sessions"])["sessions"]
+        self.json(&["--json", "ls"])["data"]["sessions"]
             .as_array()
             .unwrap()
             .clone()
@@ -160,12 +160,12 @@ fn daemon_processes(instance: &str) -> Vec<i32> {
 #[test]
 fn auto_start_keeps_stdout_clean() {
     let sb = Sandbox::new();
-    let out = sb.run(&["list-sessions"]);
+    let out = sb.run(&["--json", "ls"]);
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     let value: Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("stdout must be pure JSON ({e}):\n{stdout}"));
-    assert_eq!(value["sessions"], Value::Array(vec![]));
+    assert_eq!(value["data"]["sessions"], Value::Array(vec![]));
     assert!(sb.daemon_pid().is_some(), "daemon was auto-started");
 }
 
@@ -177,7 +177,7 @@ fn large_output_child_completes_while_nobody_polls() {
         "yes 'some output line' | head -c 2000000; touch '{}'; sleep 30",
         marker.display()
     );
-    sb.ok(&["spawn", "--name", "big", "sh", "-c", &script]);
+    sb.ok(&["spawn", "--name", "big", "--", "sh", "-c", &script]);
     assert!(
         wait_until(Duration::from_secs(20), || marker.exists()),
         "child stalled writing 2 MB while no client was polling"
@@ -191,6 +191,7 @@ fn final_screen_and_exit_status_survive_exit() {
         "spawn",
         "--name",
         "short",
+        "--",
         "sh",
         "-c",
         "echo final-words-here; exit 3",
@@ -207,7 +208,7 @@ fn final_screen_and_exit_status_survive_exit() {
     let text = snap["rows"].to_string();
     assert!(text.contains("final-words-here"), "{snap}");
 
-    let ansi = sb.ok(&["snapshot", "-s", "short"]);
+    let ansi = sb.ok(&["snapshot", "-s", "short", "--format", "ansi"]);
     let header = ansi.lines().next().unwrap_or_default();
     assert!(header.contains("session=short"), "{header}");
     assert!(header.contains("status=exited(3)"), "{header}");
@@ -228,10 +229,10 @@ fn final_screen_and_exit_status_survive_exit() {
 #[test]
 fn killed_child_is_reaped() {
     let sb = Sandbox::new();
-    sb.ok(&["spawn", "--name", "sleeper", "sleep", "60"]);
+    sb.ok(&["spawn", "--name", "sleeper", "--", "sleep", "60"]);
     let pid = sb.session("sleeper")["pid"].as_i64().expect("pid") as i32;
     assert!(process_alive(pid));
-    sb.ok(&["kill", "-s", "sleeper"]);
+    sb.ok(&["close", "sleeper"]);
     if cfg!(target_os = "linux") {
         assert!(
             wait_until(Duration::from_secs(3), || !Path::new(&format!(
@@ -249,11 +250,7 @@ fn killed_child_is_reaped() {
 fn spawned_env_comes_from_the_caller_not_the_daemon() {
     let sb = Sandbox::new();
     // Daemon starts with FOO=first ...
-    sb.command()
-        .env("FOO", "first")
-        .arg("list-sessions")
-        .output()
-        .unwrap();
+    sb.command().env("FOO", "first").arg("ls").output().unwrap();
     // ... but the spawning client has FOO=second.
     let out = sb
         .command()
@@ -264,6 +261,7 @@ fn spawned_env_comes_from_the_caller_not_the_daemon() {
             "envy",
             "--env",
             "BAR=given",
+            "--",
             "sh",
             "-c",
             "echo \"foo=$FOO bar=$BAR inst=${AGENT_TERMINAL_INSTANCE:-none}\"; sleep 30",
@@ -292,6 +290,7 @@ fn relative_cwd_resolves_against_caller_cwd() {
             "where",
             "--cwd",
             "sub",
+            "--",
             "sh",
             "-c",
             "pwd; sleep 30",
@@ -312,7 +311,7 @@ fn concurrent_auto_start_yields_one_daemon() {
     let children: Vec<_> = (0..5)
         .map(|_| {
             sb.command()
-                .arg("list-sessions")
+                .args(["--json", "ls"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
@@ -345,14 +344,14 @@ fn concurrent_auto_start_yields_one_daemon() {
 #[test]
 fn invalid_instance_name_is_an_error() {
     let sb = Sandbox::new();
-    let out = sb.run(&["--instance", "../evil", "list-sessions"]);
+    let out = sb.run(&["--instance", "../evil", "ls"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("INVALID_INPUT"));
 
     let out = sb
         .command()
         .env("AGENT_TERMINAL_INSTANCE", "has space")
-        .arg("list-sessions")
+        .arg("ls")
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -373,7 +372,7 @@ fn stop_without_daemon_does_not_start_one() {
 #[test]
 fn losing_daemon_leaves_the_winners_log_alone() {
     let sb = Sandbox::new();
-    sb.ok(&["list-sessions"]); // winner running
+    sb.ok(&["ls"]); // winner running
     let log = sb.run_dir().join(format!("{}.log", sb.instance));
     let big = vec![b'x'; 2 * 1024 * 1024];
     fs::OpenOptions::new()
@@ -399,7 +398,7 @@ fn relative_socket_dir_is_resolved_against_caller_cwd() {
         .command()
         .current_dir(&sb.root)
         .env("AGENT_TERMINAL_SOCKET_DIR", "run")
-        .arg("list-sessions")
+        .arg("ls")
         .output()
         .unwrap();
     assert!(
